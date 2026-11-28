@@ -13,11 +13,11 @@ A period during which an **Account** is logged in.
 _Avoid_: token, cookie
 
 **Role**:
-The job an **Account** holds: member, provider office, reviewer, or operations admin.
-_Avoid_: permission, group
+The job an **Account** holds: member, officer, reviewer, or admin.
+_Avoid_: permission, user type, group
 
 **Permission**:
-A single access grant held by an **Account**, such as submitting a request or deciding one.
+A single access grant shared by every **Account** of one **Role**, such as submitting a request or deciding one.
 _Avoid_: role
 
 **Member**:
