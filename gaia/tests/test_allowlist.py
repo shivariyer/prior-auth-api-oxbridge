@@ -1,0 +1,126 @@
+"""The allowlist matches the database grants in db/migrations/001_schema.sql."""
+
+import unittest
+
+from gaia.allowlist import (
+    APOLLO,
+    MILO,
+    AllowlistError,
+    ColumnType,
+    columns,
+    primary_key,
+    read_columns,
+    write_columns,
+)
+
+
+def names(service: str, table: str, *, write: bool = False) -> tuple[str, ...]:
+    source = write_columns(service, table) if write else read_columns(service, table)
+    return tuple(column.name for column in source)
+
+
+class AllowlistTest(unittest.TestCase):
+    def test_apollo_writes_accounts_and_only_reads_coverage(self) -> None:
+        self.assertEqual(names(APOLLO, "users", write=True), names(APOLLO, "users"))
+        self.assertIn("token_hash", names(APOLLO, "users"))
+        self.assertIn("token_expires_at", names(APOLLO, "users"))
+        self.assertIn("session_revoked_at", names(APOLLO, "users"))
+        self.assertEqual(
+            names(APOLLO, "permissions", write=True),
+            ("user_type", "permissions"),
+        )
+        self.assertEqual(
+            names(APOLLO, "patients", write=True),
+            ("doctor_id", "doctor_name", "patient_ids"),
+        )
+        self.assertEqual(
+            names(APOLLO, "patient_health_coverage"),
+            (
+                "patient_id",
+                "patient_name",
+                "health_plan_name",
+                "health_plan_id",
+                "coverage_start",
+                "coverage_end",
+                "coverage_list",
+            ),
+        )
+        with self.assertRaises(AllowlistError):
+            write_columns(APOLLO, "patient_health_coverage")
+
+    def test_apollo_cannot_use_authorization_tables(self) -> None:
+        for table in ("requests", "request_workflows"):
+            with self.assertRaises(AllowlistError):
+                read_columns(APOLLO, table)
+
+    def test_milo_reads_coverage_patients_and_non_secret_account_columns(self) -> None:
+        self.assertEqual(
+            names(MILO, "users"),
+            (
+                "id",
+                "name",
+                "email",
+                "user_type",
+                "patient_id",
+                "practice_name",
+                "timezone",
+                "created_at",
+            ),
+        )
+        for secret in ("token_hash", "token_expires_at", "session_revoked_at"):
+            with self.assertRaises(AllowlistError):
+                columns(MILO, "users", [secret])
+        self.assertEqual(names(MILO, "patients")[0], "doctor_id")
+        self.assertIn("patient_name", names(MILO, "patient_health_coverage"))
+        with self.assertRaises(AllowlistError):
+            write_columns(MILO, "patients")
+        with self.assertRaises(AllowlistError):
+            write_columns(MILO, "users")
+
+    def test_milo_writes_requests_and_workflows(self) -> None:
+        self.assertIn("procedures", names(MILO, "requests", write=True))
+        self.assertIn("steps", names(MILO, "request_workflows", write=True))
+        self.assertEqual(names(MILO, "requests"), names(MILO, "requests", write=True))
+        self.assertEqual(
+            names(MILO, "request_workflows"),
+            names(MILO, "request_workflows", write=True),
+        )
+
+    def test_milo_cannot_read_the_permissions_table(self) -> None:
+        with self.assertRaises(AllowlistError):
+            read_columns(MILO, "permissions")
+
+    def test_column_types_and_primary_keys(self) -> None:
+        email = columns(APOLLO, "users", ["email"])[0]
+        self.assertEqual(email.type, ColumnType.CITEXT)
+        procedures = columns(MILO, "requests", ["procedures"])[0]
+        self.assertEqual(procedures.type, ColumnType.JSONB)
+        permissions = columns(APOLLO, "permissions", ["permissions"])[0]
+        self.assertEqual(permissions.type, ColumnType.TEXT_ARRAY)
+        patient_ids = columns(MILO, "patients", ["patient_ids"])[0]
+        self.assertEqual(patient_ids.type, ColumnType.UUID_ARRAY)
+
+        self.assertEqual(primary_key(APOLLO, "users"), ("id",))
+        self.assertEqual(primary_key(APOLLO, "permissions"), ("user_type",))
+        self.assertEqual(primary_key(MILO, "patients"), ("doctor_id",))
+        self.assertEqual(primary_key(MILO, "requests"), ("id",))
+        self.assertEqual(primary_key(MILO, "request_workflows"), ("request_id",))
+
+    def test_requested_order_is_preserved_and_unknown_names_are_refused(self) -> None:
+        resolved = columns(MILO, "requests", ["approval_status", "id"])
+        self.assertEqual(tuple(column.name for column in resolved), ("approval_status", "id"))
+
+        with self.assertRaises(AllowlistError):
+            columns(MILO, "requests", [])
+        with self.assertRaises(AllowlistError):
+            columns(MILO, "requests", ["id", "id"])
+        with self.assertRaises(AllowlistError):
+            columns(MILO, "requests", ["not_a_column"])
+        with self.assertRaises(AllowlistError):
+            read_columns(MILO, "not_a_table")
+        with self.assertRaises(AllowlistError):
+            read_columns("propylon", "users")
+
+
+if __name__ == "__main__":
+    unittest.main()
