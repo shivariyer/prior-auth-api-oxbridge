@@ -1,0 +1,2 @@
+export GAIA_MILO_TOKEN=local-milo-token
+export GAIA_APOLLO_TOKEN=local-apollo-token
