@@ -1,0 +1,50 @@
+{
+  "operations": [
+    {
+      "op": "insert",
+      "table": "requests",
+      "rows": [
+        {
+          "id": "9c0d1e2f-3333-4444-8555-666677778888",
+          "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
+          "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
+          "practice_name": "Maine Orthopedics",
+          "timezone": "America/New_York",
+          "procedures": [
+            {
+              "line_number": 1,
+              "code": "99213",
+              "code_system": "cpt",
+              "units": 1,
+              "decision": "pending",
+              "denial_reason": null
+            }
+          ],
+          "diagnosis": "M54.5",
+          "date_of_service": "2026-12-01",
+          "approval_status": "pending",
+          "idempotency_key": "8f1c2d3e-4a5b-4678-9c0d-1e2f3a4b5c6d"
+        }
+      ]
+    },
+    {
+      "op": "insert",
+      "table": "request_workflows",
+      "rows": [
+        {
+          "request_id": "9c0d1e2f-3333-4444-8555-666677778888",
+          "steps": [
+            {
+              "action": "submitted",
+              "actor_kind": "user",
+              "actor_user_id": "1a2b3c4d-5555-4666-8777-888899990000",
+              "at": "2026-11-25T18:00:00Z",
+              "assigned_to": null,
+              "outcome": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

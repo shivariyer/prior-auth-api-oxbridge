@@ -10,6 +10,7 @@ from gaia.allowlist import (
     columns,
     primary_key,
     read_columns,
+    tables,
     write_columns,
 )
 
@@ -89,6 +90,14 @@ class AllowlistTest(unittest.TestCase):
     def test_milo_cannot_read_the_permissions_table(self) -> None:
         with self.assertRaises(AllowlistError):
             read_columns(MILO, "permissions")
+        self.assertEqual(
+            tables(MILO),
+            ("patient_health_coverage", "users", "patients", "requests", "request_workflows"),
+        )
+        self.assertEqual(
+            tables(APOLLO),
+            ("permissions", "patient_health_coverage", "users", "patients"),
+        )
 
     def test_column_types_and_primary_keys(self) -> None:
         email = columns(APOLLO, "users", ["email"])[0]

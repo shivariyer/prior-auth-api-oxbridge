@@ -1,0 +1,77 @@
+{
+  "operations": [
+    {
+      "op": "insert",
+      "table": "permissions",
+      "rows": [
+        {
+          "user_type": "member",
+          "permissions": ["view_own_requests"]
+        },
+        {
+          "user_type": "officer",
+          "permissions": ["submit_request", "view_practice_requests", "view_clinical_note"]
+        },
+        {
+          "user_type": "reviewer",
+          "permissions": ["view_queue", "pick_up_request", "decide_request", "view_assigned", "view_clinical_note", "view_denial_reason"]
+        },
+        {
+          "user_type": "admin",
+          "permissions": ["reassign_request", "view_all", "view_clinical_note", "view_denial_reason", "view_audit", "manage_permissions"]
+        }
+      ]
+    },
+    {
+      "op": "insert",
+      "table": "users",
+      "rows": [
+        {
+          "id": "1a2b3c4d-5555-4666-8777-888899990000",
+          "name": "Maine Orthopedics",
+          "email": "office-maine@example.com",
+          "user_type": "officer",
+          "practice_name": "Maine Orthopedics",
+          "timezone": "America/New_York"
+        },
+        {
+          "id": "8d7c6b5a-4444-4555-8666-777788889999",
+          "name": "Hawaii Clinic",
+          "email": "office-hawaii@example.com",
+          "user_type": "officer",
+          "practice_name": "Hawaii Clinic",
+          "timezone": "Pacific/Honolulu"
+        },
+        {
+          "id": "2b3c4d5e-6666-4777-8888-999900001111",
+          "name": "Nurse Reviewer",
+          "email": "reviewer-nurse@example.com",
+          "user_type": "reviewer",
+          "practice_name": null,
+          "timezone": null
+        }
+      ]
+    },
+    {
+      "op": "insert",
+      "table": "patients",
+      "rows": [
+        {
+          "doctor_id": "1a2b3c4d-5555-4666-8777-888899990000",
+          "doctor_name": "Maine Orthopedics",
+          "patient_ids": ["6b9f1c2a-1111-4222-8333-444455556666"]
+        },
+        {
+          "doctor_id": "8d7c6b5a-4444-4555-8666-777788889999",
+          "doctor_name": "Hawaii Clinic",
+          "patient_ids": []
+        },
+        {
+          "doctor_id": "2b3c4d5e-6666-4777-8888-999900001111",
+          "doctor_name": "Nurse Reviewer",
+          "patient_ids": []
+        }
+      ]
+    }
+  ]
+}

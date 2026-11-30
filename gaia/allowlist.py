@@ -146,6 +146,13 @@ def _visible(service: str, table: str, *, write: bool) -> tuple[Column, ...]:
     return tuple(column for column in _TABLES[table] if column.name in allowed)
 
 
+def tables(service: str) -> tuple[str, ...]:
+    """Tables this service may read, in schema order."""
+    if service not in (APOLLO, MILO):
+        raise AllowlistError(f"unknown service {service}")
+    return tuple(name for name in _TABLES if (service, name) in _GRANTS)
+
+
 def read_columns(service: str, table: str) -> tuple[Column, ...]:
     """Columns this service may select, in schema order."""
     return _visible(service, table, write=False)
