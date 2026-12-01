@@ -16,63 +16,21 @@ import argparse
 import json
 import os
 import sys
-import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, TextIO
 
 from gaia.allowlist import MILO, AllowlistError, read_columns, tables, write_columns
 from gaia.auth import APOLLO_TOKEN_ENV, MILO_TOKEN_ENV
+from gaia.client import URL_ENV, GaiaClient, GaiaError, Opener
 
-_URL_ENV = "GAIA_URL"
 _SERVICE_ENV = "GAIA_SERVICE"
 _OPS = {"eq", "neq", "lt", "lte", "gt", "gte", "in", "is_null", "is_not_null"}
 _PRESENCE = {"is_null", "is_not_null"}
-Opener = Callable[..., Any]
 
 
 class UsageError(Exception):
     """The command line itself is wrong."""
-
-
-class CallError(Exception):
-    """Gaia refused the call. ``body`` is the shared error body."""
-
-    def __init__(self, status: int, body: dict[str, Any]) -> None:
-        self.status = status
-        self.body = body
-        super().__init__(body.get("error", {}).get("code", "call failed"))
-
-
-class Client:
-    """One service credential and the Gaia base URL."""
-
-    def __init__(self, base_url: str, service: str, token: str, opener: Opener = urllib.request.urlopen) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.service = service
-        self.token = token
-        self.opener = opener
-
-    def health(self) -> Any:
-        return self._call("GET", "/healthz", None)
-
-    def call(self, path: str, body: Mapping[str, Any]) -> Any:
-        return self._call("POST", path, body)
-
-    def _call(self, method: str, path: str, body: Mapping[str, Any] | None) -> Any:
-        data = None if body is None else json.dumps(body).encode()
-        request = urllib.request.Request(self.base_url + path, data=data, method=method)
-        if body is not None:
-            request.add_header("Authorization", f"Bearer {self.token}")
-            request.add_header("X-Actor-Service", self.service)
-            request.add_header("Content-Type", "application/json")
-        try:
-            with self.opener(request, timeout=30) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as error:
-            raise CallError(error.code, _error_body(error)) from None
-        except urllib.error.URLError as error:
-            raise CallError(0, {"error": {"code": "unavailable", "message": "Gaia is not reachable.", "issues": []}}) from error
 
 
 def main(
@@ -90,8 +48,8 @@ def main(
     except UsageError as exc:
         print(str(exc), file=err)
         return 2
-    except CallError as exc:
-        json.dump(exc.body, err)
+    except GaiaError as exc:
+        json.dump(exc.body(), err)
         print(file=err)
         return 1
     except AllowlistError:
@@ -112,19 +70,19 @@ def _run(args: argparse.Namespace, opener: Opener, out: TextIO) -> None:
         _emit(client.health(), out, as_json=True)
         return
     if args.command == "select":
-        _emit(client.call("/v1/rows/select", _select_body(args)), out, as_json=args.json)
+        _emit(client.select(_select_body(args)), out, as_json=args.json)
         return
     if args.command == "insert":
-        _emit(client.call("/v1/rows/insert", {"table": args.table, "rows": _rows(args.file)}), out, as_json=args.json)
+        _emit(client.insert({"table": args.table, "rows": _rows(args.file)}), out, as_json=args.json)
         return
     if args.command == "update":
-        _emit(client.call("/v1/rows/update", _update_body(args)), out, as_json=args.json)
+        _emit(client.update(_update_body(args)), out, as_json=args.json)
         return
     if args.command == "delete":
-        _emit(client.call("/v1/rows/delete", _delete_body(args)), out, as_json=args.json)
+        _emit(client.delete(_delete_body(args)), out, as_json=args.json)
         return
     if args.command == "transaction":
-        _emit(client.call("/v1/transactions", {"operations": _operations(args.file)}), out, as_json=args.json)
+        _emit(client.transaction(_operations(args.file)), out, as_json=args.json)
         return
     raise UsageError(f"unknown command {args.command}")
 
@@ -138,7 +96,7 @@ def _parser() -> argparse.ArgumentParser:
             "Its tokens are local-apollo-token and local-milo-token."
         ),
     )
-    parser.add_argument("--url", default=os.environ.get(_URL_ENV, "http://127.0.0.1:8080"))
+    parser.add_argument("--url", default=os.environ.get(URL_ENV, "http://127.0.0.1:8080"))
     parser.add_argument("--service", choices=("apollo", "milo"), default=os.environ.get(_SERVICE_ENV, MILO))
     parser.add_argument("--token", help="Defaults to GAIA_APOLLO_TOKEN or GAIA_MILO_TOKEN for --service.")
     parser.add_argument("--json", action="store_true", help="Print the response JSON.")
@@ -178,12 +136,12 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _client(args: argparse.Namespace, opener: Opener) -> Client:
+def _client(args: argparse.Namespace, opener: Opener) -> GaiaClient:
     token = args.token or os.environ.get(APOLLO_TOKEN_ENV if args.service == "apollo" else MILO_TOKEN_ENV)
     if not token:
         name = APOLLO_TOKEN_ENV if args.service == "apollo" else MILO_TOKEN_ENV
         raise UsageError(f"missing {name}")
-    return Client(args.url, args.service, token, opener)
+    return GaiaClient(args.url, args.service, token, opener)
 
 
 def _select_body(args: argparse.Namespace) -> dict[str, Any]:
@@ -389,16 +347,6 @@ def _cell(value: Any) -> str:
     if len(text) > 60:
         return text[:59] + "…"
     return text
-
-
-def _error_body(error: urllib.error.HTTPError) -> dict[str, Any]:
-    try:
-        parsed = json.loads(error.read().decode())
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        parsed = None
-    if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
-        return parsed
-    return {"error": {"code": "internal_error", "message": "The request could not be completed.", "issues": []}}
 
 
 if __name__ == "__main__":
