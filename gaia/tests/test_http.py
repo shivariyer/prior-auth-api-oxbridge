@@ -39,7 +39,7 @@ class _Cursor:
         return False
 
     def execute(self, sql: str, _params: object = None) -> None:
-        if sql.startswith("UPDATE"):
+        if sql.startswith("UPDATE") or sql.startswith("DELETE"):
             self.rowcount = self.count
             self._rows = []
             return
@@ -220,6 +220,21 @@ class HttpTest(unittest.TestCase):
         )
         self.assertEqual(updated, 200)
         self.assertEqual(update_body, {"count": 1})
+
+        deleted, delete_body = _call(
+            self.app,
+            "POST",
+            "/v1/rows/delete",
+            {
+                "table": "patients",
+                "filters": [{"column": "doctor_id", "op": "eq", "value": "doc-1"}],
+                "require_count": 1,
+            },
+            token=APOLLO_TOKEN,
+            service="apollo",
+        )
+        self.assertEqual(deleted, 200)
+        self.assertEqual(delete_body, {"count": 1})
 
         ran, results = _call(
             self.app,

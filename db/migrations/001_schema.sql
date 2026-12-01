@@ -1065,10 +1065,10 @@ GRANT SELECT, INSERT, UPDATE ON
   app.patients
 TO apollo_svc;
 GRANT SELECT ON app.patient_health_coverage TO apollo_svc;
--- The only delete a service role has. Changing an officer or reviewer into
--- another role has to remove the list row, and that table is not the audit trail.
+-- Changing an officer or reviewer into another role has to remove the list
+-- row. An account that has left is deleted by Apollo, after that list is gone.
 -- Requests and workflow rows stay undeletable for these roles and for the owner.
-GRANT DELETE ON app.patients TO apollo_svc;
+GRANT DELETE ON app.patients, app.users TO apollo_svc;
 
 GRANT SELECT, INSERT, UPDATE ON app.requests, app.request_workflows TO milo_svc;
 GRANT SELECT ON app.patient_health_coverage, app.patients TO milo_svc;

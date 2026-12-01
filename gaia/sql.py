@@ -1,4 +1,4 @@
-"""Build select, insert, and update statements.
+"""Build select, insert, update, and delete statements.
 
 Identifiers come from the allowlist and are quoted. Values are parameters, so
 a filter value is never concatenated into the SQL text. ``require_count`` is
@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from gaia.allowlist import Column, ColumnType, columns, read_columns, write_columns
+from gaia.allowlist import Column, ColumnType, columns, delete_table, read_columns, write_columns
 
 _SCHEMA = "app"
 _LIMIT_MAX = 500
@@ -112,6 +112,25 @@ def build_update(service: str, body: Mapping[str, object]) -> Statement:
         require_count = _whole_number(body["require_count"], name="require_count", minimum=0, maximum=None)
     sql = f"UPDATE {_qualified(table)} SET {assignments} WHERE {where}"
     return Statement(sql, (*set_params, *where_params), require_count)
+
+
+def build_delete(service: str, body: Mapping[str, object]) -> Statement:
+    """Delete rows chosen by filters. Apollo may delete a patient list or an account.
+
+    ``require_count`` is not applied here. A delete without filters is refused,
+    so a request cannot remove every list.
+    """
+    _expect_keys(body, {"table", "filters", "require_count"})
+    table = _table_name(body)
+    delete_table(service, table)
+    if "filters" not in body or not body["filters"]:
+        raise QueryError("filters are required")
+    where, params = _filters(service, table, body["filters"])
+    require_count = None
+    if "require_count" in body:
+        require_count = _whole_number(body["require_count"], name="require_count", minimum=0, maximum=None)
+    sql = f"DELETE FROM {_qualified(table)} WHERE {where}"
+    return Statement(sql, params, require_count)
 
 
 def _table_name(body: Mapping[str, object]) -> str:

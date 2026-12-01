@@ -1,6 +1,6 @@
 """HTTP entrypoint for Gaia.
 
-``GET /healthz`` only checks that the process is up. The four storage routes
+``GET /healthz`` only checks that the process is up. The storage routes
 check the service credential, then run one transaction. Logs record the
 method, path, status, and error code. They do not record tokens, request
 bodies, or database messages.
@@ -33,9 +33,10 @@ _ROUTES = {
     ("POST", "/v1/rows/select"): "select",
     ("POST", "/v1/rows/insert"): "insert",
     ("POST", "/v1/rows/update"): "update",
+    ("POST", "/v1/rows/delete"): "delete",
     ("POST", "/v1/transactions"): "transaction",
 }
-_PATHS = {"/healthz", "/v1/rows/select", "/v1/rows/insert", "/v1/rows/update", "/v1/transactions"}
+_PATHS = {"/healthz", "/v1/rows/select", "/v1/rows/insert", "/v1/rows/update", "/v1/rows/delete", "/v1/transactions"}
 _PHRASES = {
     200: "OK",
     400: "Bad Request",

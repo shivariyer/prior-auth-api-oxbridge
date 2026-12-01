@@ -120,6 +120,9 @@ def _run(args: argparse.Namespace, opener: Opener, out: TextIO) -> None:
     if args.command == "update":
         _emit(client.call("/v1/rows/update", _update_body(args)), out, as_json=args.json)
         return
+    if args.command == "delete":
+        _emit(client.call("/v1/rows/delete", _delete_body(args)), out, as_json=args.json)
+        return
     if args.command == "transaction":
         _emit(client.call("/v1/transactions", {"operations": _operations(args.file)}), out, as_json=args.json)
         return
@@ -165,7 +168,12 @@ def _parser() -> argparse.ArgumentParser:
     update.add_argument("--where", action="append", required=True, help="column=op:value. At least one filter is required.")
     update.add_argument("--require-count", type=int)
 
-    transaction = commands.add_parser("transaction", help="Run select, insert, and update operations in one transaction.")
+    delete = commands.add_parser("delete", help="Delete rows chosen by filters.")
+    delete.add_argument("table")
+    delete.add_argument("--where", action="append", required=True, help="column=op:value. At least one filter is required.")
+    delete.add_argument("--require-count", type=int)
+
+    transaction = commands.add_parser("transaction", help="Run select, insert, update, and delete operations in one transaction.")
     transaction.add_argument("--file", required=True, help="A JSON array of operations, or an object with an operations array.")
     return parser
 
@@ -199,6 +207,16 @@ def _update_body(args: argparse.Namespace) -> dict[str, Any]:
         "table": args.table,
         "filters": [_where(text) for text in args.where],
         "set": _assignments(args.assignments),
+    }
+    if args.require_count is not None:
+        body["require_count"] = args.require_count
+    return body
+
+
+def _delete_body(args: argparse.Namespace) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "table": args.table,
+        "filters": [_where(text) for text in args.where],
     }
     if args.require_count is not None:
         body["require_count"] = args.require_count

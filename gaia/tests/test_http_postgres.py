@@ -23,6 +23,7 @@ import psycopg
 from gaia.auth import ServiceCredentials
 from gaia.http import App, bind
 from gaia.tests.test_tx import (
+    HAWAII,
     PATIENT,
     REVIEWER,
     SEED,
@@ -41,6 +42,7 @@ _APOLLO = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa99"
 _ADMIN = "4d5e6f70-8888-4999-8aaa-111122223333"
 _VERMONT = "9a8b7c6d-1111-4222-8333-444455556666"
 _NOTES = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa21"
+_DEPARTED = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa31"
 _WHEN = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$"
 
 
@@ -385,6 +387,150 @@ class HttpPostgresTest(unittest.TestCase):
                 ]
             },
         )
+
+    def test_apollo_deletes_a_patient_list(self) -> None:
+        refused, refused_body = self._post(
+            "/v1/rows/delete",
+            {
+                "table": "patients",
+                "filters": [{"column": "doctor_id", "op": "eq", "value": HAWAII}],
+                "require_count": 1,
+            },
+            service="milo",
+        )
+        self.assertEqual(refused, 400)
+        self.assertEqual(refused_body["error"]["code"], "gaia_rejected")
+        self.assertEqual(refused_body["error"]["message"], "Unknown table or column.")
+
+        status, body = self._post(
+            "/v1/rows/delete",
+            {
+                "table": "patients",
+                "filters": [{"column": "doctor_id", "op": "eq", "value": HAWAII}],
+                "require_count": 1,
+            },
+            service="apollo",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"count": 1})
+
+        _status, stored = self._post(
+            "/v1/rows/select",
+            {
+                "table": "patients",
+                "columns": ["doctor_id"],
+                "filters": [{"column": "doctor_id", "op": "eq", "value": HAWAII}],
+                "limit": 1,
+            },
+            service="apollo",
+        )
+        self.assertEqual(stored, {"rows": []})
+
+        lost, lost_body = self._post(
+            "/v1/rows/delete",
+            {
+                "table": "patients",
+                "filters": [{"column": "doctor_id", "op": "eq", "value": HAWAII}],
+                "require_count": 1,
+            },
+            service="apollo",
+        )
+        self.assertEqual(lost, 409)
+        self.assertEqual(lost_body["error"]["code"], "row_count_mismatch")
+
+    def test_apollo_deletes_an_account_after_its_patient_list(self) -> None:
+        created, _account = self._post(
+            "/v1/rows/insert",
+            {
+                "table": "users",
+                "rows": [
+                    {
+                        "id": _DEPARTED,
+                        "name": "Departed Office",
+                        "email": "departed@example.com",
+                        "user_type": "officer",
+                        "practice_name": "Departed Office",
+                        "timezone": "America/New_York",
+                    }
+                ],
+            },
+            service="apollo",
+        )
+        self.assertEqual(created, 200)
+        listed, _patients = self._post(
+            "/v1/rows/insert",
+            {
+                "table": "patients",
+                "rows": [
+                    {
+                        "doctor_id": _DEPARTED,
+                        "doctor_name": "Departed Office",
+                        "patient_ids": [],
+                    }
+                ],
+            },
+            service="apollo",
+        )
+        self.assertEqual(listed, 200)
+
+        blocked, blocked_body = self._post(
+            "/v1/rows/delete",
+            {
+                "table": "users",
+                "filters": [{"column": "id", "op": "eq", "value": _DEPARTED}],
+                "require_count": 1,
+            },
+            service="apollo",
+        )
+        self.assertEqual(blocked, 409)
+        self.assertEqual(blocked_body["error"]["constraint"], "patients_doctor_id_fkey")
+
+        refused, refused_body = self._post(
+            "/v1/rows/delete",
+            {
+                "table": "users",
+                "filters": [{"column": "id", "op": "eq", "value": _DEPARTED}],
+                "require_count": 1,
+            },
+            service="milo",
+        )
+        self.assertEqual(refused, 400)
+        self.assertEqual(refused_body["error"]["message"], "Unknown table or column.")
+
+        status, body = self._post(
+            "/v1/transactions",
+            {
+                "operations": [
+                    {
+                        "op": "delete",
+                        "table": "patients",
+                        "filters": [{"column": "doctor_id", "op": "eq", "value": _DEPARTED}],
+                        "require_count": 1,
+                    },
+                    {
+                        "op": "delete",
+                        "table": "users",
+                        "filters": [{"column": "id", "op": "eq", "value": _DEPARTED}],
+                        "require_count": 1,
+                    },
+                ]
+            },
+            service="apollo",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["results"], [{"count": 1}, {"count": 1}])
+
+        _status, stored = self._post(
+            "/v1/rows/select",
+            {
+                "table": "users",
+                "columns": ["id"],
+                "filters": [{"column": "id", "op": "eq", "value": _DEPARTED}],
+                "limit": 1,
+            },
+            service="apollo",
+        )
+        self.assertEqual(stored, {"rows": []})
 
     def _submit(self, request_id: str, idempotency_key: str, note: str | None = None) -> tuple[int, Any]:
         return self._post(

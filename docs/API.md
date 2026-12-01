@@ -666,13 +666,14 @@ Content-Type: application/json
 
 Storage. Base URL `http://gaia:8080`, reachable only inside the cluster. No ingress.
 
-Caller headers: `Authorization: Bearer <service-token>` and `X-Actor-Service: apollo` or `X-Actor-Service: milo`. The token selects the database role. There is no delete operation. Filter values are query parameters, never concatenated into SQL text.
+Caller headers: `Authorization: Bearer <service-token>` and `X-Actor-Service: apollo` or `X-Actor-Service: milo`. The token selects the database role. `DeleteRows` removes a `patients` or `users` row for Apollo. No other table can be deleted. Filter values are query parameters, never concatenated into SQL text.
 
 Filter operators: `eq`, `neq`, `lt`, `lte`, `gt`, `gte`, `in`, `is_null`, `is_not_null`.
 
 - [SelectRows](#selectrows)
 - [InsertRows](#insertrows)
 - [UpdateRows](#updaterows)
+- [DeleteRows](#deleterows)
 - [ExecuteTransaction](#executetransaction)
 
 Refusals, 400 `gaia_rejected` unless noted:
@@ -874,13 +875,60 @@ Content-Type: application/json
 { "count": 1 }
 ```
 
+### DeleteRows
+
+`POST /v1/rows/delete`
+
+Apollo only. Deletes `patients` or `users` rows chosen by filters. A request, workflow row, permission list, or coverage row cannot be deleted. Only an admin may delete a `users` row; Apollo checks the session before it calls this. A `users` row that still has a patient list, or that a request or workflow row names, is refused by the database.
+
+Arguments:
+
+- `table` (`text`, required) — `patients` or `users`.
+- `filters` (array, required) — same shape as [SelectRows](#selectrows) filters. At least one filter is required.
+- `require_count` (`int`, optional) — when present, the number of deleted rows must equal it. A mismatch deletes nothing and returns 409 `row_count_mismatch`.
+
+Returns:
+
+- **200** — `count` (`int`), the number of rows deleted.
+- **400** `gaia_rejected` — `error.code`, `error.message`. Unknown table or column, or a table this service may not delete.
+- **401** — `error.code`, `error.message`. The service token is missing or does not match `X-Actor-Service`.
+- **409** `row_count_mismatch` — `error.code`, `error.message`. `require_count` was set and the matched count differed. Nothing was deleted.
+- **409** `constraint_violation` — `error.code`, `error.message`, `error.constraint`. Nothing was deleted.
+
+Example call. Removing the Hawaii patient list.
+
+```http
+POST /v1/rows/delete HTTP/1.1
+Host: gaia:8080
+Authorization: Bearer example-apollo-service-token
+Content-Type: application/json
+X-Actor-Service: apollo
+
+{
+  "table": "patients",
+  "filters": [
+    { "column": "doctor_id", "op": "eq", "value": "8d7c6b5a-4444-4555-8666-777788889999" }
+  ],
+  "require_count": 1
+}
+```
+
+Example return:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{ "count": 1 }
+```
+
 ### ExecuteTransaction
 
 `POST /v1/transactions`
 
 Arguments:
 
-- `operations` (array, required) — each object has `op` (`text`, required: `select`, `insert`, or `update`) and the arguments of that operation. The operations run in order in one database transaction. A constraint failure or a `require_count` mismatch rolls the whole transaction back. The response is the per-operation results in order.
+- `operations` (array, required) — each object has `op` (`text`, required: `select`, `insert`, `update`, or `delete`) and the arguments of that operation. The operations run in order in one database transaction. A constraint failure or a `require_count` mismatch rolls the whole transaction back. The response is the per-operation results in order.
 
 [SubmitRequest](#submitrequest), a `decide` [UpdateRequest](#updaterequest), [SetPermissions](#setpermissions), and expiry use this call.
 

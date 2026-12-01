@@ -146,6 +146,21 @@ def _visible(service: str, table: str, *, write: bool) -> tuple[Column, ...]:
     return tuple(column for column in _TABLES[table] if column.name in allowed)
 
 
+_DELETES = frozenset({(APOLLO, "patients"), (APOLLO, "users")})
+
+
+def delete_table(service: str, table: str) -> None:
+    """Raise unless this service may delete rows from the table.
+
+    Apollo may delete a ``patients`` row or a ``users`` row. No service may
+    delete a request, a workflow row, a permission list, or coverage.
+    """
+    if service not in (APOLLO, MILO):
+        raise AllowlistError(f"unknown service {service}")
+    if (service, table) not in _DELETES:
+        raise AllowlistError(f"{service} cannot delete table {table}")
+
+
 def tables(service: str) -> tuple[str, ...]:
     """Tables this service may read, in schema order."""
     if service not in (APOLLO, MILO):

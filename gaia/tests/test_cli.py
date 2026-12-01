@@ -162,6 +162,29 @@ class CliTest(unittest.TestCase):
         self.assertEqual(seen[2][0], "http://127.0.0.1:8080/v1/transactions")
         self.assertEqual(seen[2][1]["operations"][0]["op"], "update")
 
+    def test_delete_uses_its_route(self) -> None:
+        seen: list[tuple[str, Any]] = []
+
+        def opener(request: Any, timeout: int = 30) -> _Response:
+            seen.append((request.full_url, json.loads(request.data.decode())))
+            return _Response(200, {"count": 1})
+
+        stdout, code = _run(
+            [
+                "--service", "apollo",
+                "--token", "apollo-token",
+                "delete", "patients",
+                "--where", "doctor_id=eq:8d7c6b5a-4444-4555-8666-777788889999",
+                "--require-count", "1",
+            ],
+            opener=opener,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn('"count": 1', stdout)
+        self.assertEqual(seen[0][0], "http://127.0.0.1:8080/v1/rows/delete")
+        self.assertEqual(seen[0][1]["require_count"], 1)
+        self.assertEqual(seen[0][1]["filters"][0]["column"], "doctor_id")
+
     def test_a_missing_token_names_the_variable(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
             stderr, code = _run(["--service", "milo", "health"], stderr=True, opener=lambda *_args, **_kwargs: None)

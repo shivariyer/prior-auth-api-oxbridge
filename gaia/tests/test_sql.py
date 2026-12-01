@@ -3,7 +3,7 @@
 import unittest
 
 from gaia.allowlist import MILO, AllowlistError
-from gaia.sql import QueryError, build_insert, build_select, build_update
+from gaia.sql import QueryError, build_delete, build_insert, build_select, build_update
 
 
 class SelectTest(unittest.TestCase):
@@ -217,6 +217,59 @@ class UpdateTest(unittest.TestCase):
             build_update(MILO, {"table": "requests", "filters": [], "set": {"diagnosis": "M54.5"}})
         with self.assertRaises(AllowlistError):
             build_update("apollo", {"table": "requests", "filters": [{"column": "id", "op": "eq", "value": "x"}], "set": {"diagnosis": "M54.5"}})
+
+
+class DeleteTest(unittest.TestCase):
+    def test_apollo_deletes_one_patient_list_by_filter(self) -> None:
+        statement = build_delete(
+            "apollo",
+            {
+                "table": "patients",
+                "filters": [{"column": "doctor_id", "op": "eq", "value": "8d7c6b5a-4444-4555-8666-777788889999"}],
+                "require_count": 1,
+            },
+        )
+        self.assertEqual(
+            statement.sql,
+            'DELETE FROM "app"."patients" WHERE "doctor_id" = %s::uuid',
+        )
+        self.assertEqual(statement.params, ("8d7c6b5a-4444-4555-8666-777788889999",))
+        self.assertEqual(statement.require_count, 1)
+
+    def test_apollo_deletes_one_account_by_filter(self) -> None:
+        statement = build_delete(
+            "apollo",
+            {
+                "table": "users",
+                "filters": [{"column": "id", "op": "eq", "value": "4d5e6f70-8888-4999-8aaa-111122223333"}],
+                "require_count": 1,
+            },
+        )
+        self.assertEqual(
+            statement.sql,
+            'DELETE FROM "app"."users" WHERE "id" = %s::uuid',
+        )
+        self.assertEqual(statement.params, ("4d5e6f70-8888-4999-8aaa-111122223333",))
+        self.assertEqual(statement.require_count, 1)
+
+    def test_a_delete_without_filters_or_of_another_table_is_refused(self) -> None:
+        with self.assertRaises(QueryError):
+            build_delete("apollo", {"table": "patients", "filters": []})
+        with self.assertRaises(AllowlistError):
+            build_delete(
+                MILO,
+                {"table": "patients", "filters": [{"column": "doctor_id", "op": "eq", "value": "x"}]},
+            )
+        with self.assertRaises(AllowlistError):
+            build_delete(
+                "apollo",
+                {"table": "permissions", "filters": [{"column": "user_type", "op": "eq", "value": "admin"}]},
+            )
+        with self.assertRaises(AllowlistError):
+            build_delete(
+                "apollo",
+                {"table": "requests", "filters": [{"column": "id", "op": "eq", "value": "x"}]},
+            )
 
 
 if __name__ == "__main__":

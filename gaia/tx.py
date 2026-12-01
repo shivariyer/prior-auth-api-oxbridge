@@ -18,10 +18,10 @@ from psycopg.types.json import Jsonb
 
 from gaia.allowlist import APOLLO, MILO
 from gaia.auth import Caller
-from gaia.sql import QueryError, Statement, build_insert, build_select, build_update
+from gaia.sql import QueryError, Statement, build_delete, build_insert, build_select, build_update
 
 _ROLE_FOR = {APOLLO: "apollo_svc", MILO: "milo_svc"}
-_BUILDERS = {"select": build_select, "insert": build_insert, "update": build_update}
+_BUILDERS = {"select": build_select, "insert": build_insert, "update": build_update, "delete": build_delete}
 
 
 class RowCountMismatch(Exception):
@@ -57,8 +57,8 @@ def execute(
 ) -> list[dict[str, Any]]:
     """Run ``operations`` in order and commit, or roll back and raise.
 
-    A select or insert result is ``{"rows": [...]}``. An update result is
-    ``{"count": n}``. One operation is a select, insert, or update call.
+    A select or insert result is ``{"rows": [...]}``. An update or delete result
+    is ``{"count": n}``. One operation is a select, insert, update, or delete call.
     """
     role = _ROLE_FOR.get(caller.service)
     if role is None or caller.role != role:
@@ -83,11 +83,11 @@ def _operation(cursor: Any, service: str, operation: Mapping[str, Any]) -> dict[
     kind = operation.get("op")
     builder = _BUILDERS.get(kind) if isinstance(kind, str) else None
     if builder is None:
-        raise QueryError("op must be select, insert, or update")
+        raise QueryError("op must be select, insert, update, or delete")
     body = {key: value for key, value in operation.items() if key != "op"}
     statement = builder(service, body)
     cursor.execute(statement.sql, _bind(statement))
-    if kind == "update":
+    if kind in ("update", "delete"):
         return {"count": _updated(cursor, statement)}
     return {"rows": _records(cursor)}
 

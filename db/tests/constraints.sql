@@ -556,6 +556,13 @@ SELECT pg_temp.assert_fails(
 );
 
 SELECT pg_temp.assert_fails(
+  'milo cannot delete an account',
+  ARRAY[$$DELETE FROM app.users WHERE email = 'office-maine@example.com'$$],
+  '42501',
+  NULL
+);
+
+SELECT pg_temp.assert_fails(
   'milo cannot delete a request',
   ARRAY[$$DELETE FROM app.requests WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2'$$],
   '42501',
@@ -600,6 +607,10 @@ SELECT pg_temp.assert_fails(
 
 SELECT pg_temp.assert_ok('apollo can create an account', ARRAY[
   $$INSERT INTO app.users (email) VALUES ('ada@example.com')$$
+]);
+
+SELECT pg_temp.assert_ok('apollo can delete an account that has left', ARRAY[
+  $$DELETE FROM app.users WHERE email = 'ada@example.com'$$
 ]);
 
 SELECT pg_temp.assert_ok('apollo can remove a treating list when a role changes', ARRAY[
