@@ -98,6 +98,38 @@ class CliTest(unittest.TestCase):
         self.assertIsNone(seen["authorization"])
         self.assertEqual(seen["body"], {"email": ADDRESS})
 
+    def test_session_sends_the_bearer_token_and_does_not_print_it_on_refusal(self) -> None:
+        seen: dict[str, Any] = {}
+
+        def opener(request: Any, timeout: int = 30) -> _Response:
+            seen["url"] = request.full_url
+            seen["authorization"] = request.get_header("Authorization")
+            seen["data"] = request.data
+            return _Response(200, {"user_id": "user-1", "email": "ada@example.com", "permissions": [], "patient_ids": []})
+
+        stdout, code = _run(["session", "--token", "example-session-token"], opener=opener)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)["user_id"], "user-1")
+        self.assertNotIn("example-session-token", stdout)
+        self.assertEqual(seen["url"], "http://127.0.0.1:8081/v1/sessions/current")
+        self.assertEqual(seen["authorization"], "Bearer example-session-token")
+        self.assertIsNone(seen["data"])
+
+        def refused(request: Any, timeout: int = 30) -> _Response:
+            body = json.dumps(
+                {"error": {"code": "session_invalid", "message": "This session is not valid.", "issues": []}}
+            ).encode()
+            raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, io.BytesIO(body))
+
+        stderr, refused_code = _run(["session", "--token", "example-session-token"], opener=refused, stderr=True)
+        self.assertEqual(refused_code, 1)
+        self.assertIn("session_invalid", stderr)
+        self.assertNotIn("example-session-token", stderr)
+
+        missing, missing_code = _run(["session"], opener=opener, stderr=True)
+        self.assertEqual(missing_code, 2)
+        self.assertEqual(missing, "missing APOLLO_SESSION\n")
+
     def test_a_refusal_prints_the_error_body_and_not_the_email(self) -> None:
         def opener(request: Any, timeout: int = 30) -> _Response:
             body = json.dumps(

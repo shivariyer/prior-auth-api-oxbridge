@@ -34,7 +34,7 @@ class ApolloError(Exception):
 
 
 class ApolloClient:
-    """Health, CreateAccount, and Login."""
+    """Health, CreateAccount, Login, and Resolve session."""
 
     def __init__(self, base_url: str, opener: Opener = urllib.request.urlopen) -> None:
         self.base_url = base_url.rstrip("/")
@@ -52,12 +52,24 @@ class ApolloClient:
         """Log in. The plaintext token is in the response and is not sent again."""
         return self._request("POST", "/v1/sessions", {"email": email})
 
-    def _request(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
+    def resolve_session(self, token: str) -> dict[str, Any]:
+        """Resolve a bearer token. The token is sent once and is not in the response."""
+        return self._request("GET", "/v1/sessions/current", None, token=token)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None,
+        token: str | None = None,
+    ) -> dict[str, Any]:
         headers = {}
         data = None
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
         if body is not None:
             data = json.dumps(body).encode()
-            headers = {"Content-Type": "application/json"}
+            headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self.base_url + path, data=data, method=method, headers=headers)
         try:
             with self.opener(request, timeout=30) as response:

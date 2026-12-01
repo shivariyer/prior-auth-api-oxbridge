@@ -4,6 +4,7 @@
     python -m apollo.cli health
     python -m apollo.cli create-account ada@example.com
     python -m apollo.cli login ada@example.com
+    python -m apollo.cli session --token "$APOLLO_SESSION"
 """
 
 from __future__ import annotations
@@ -58,6 +59,12 @@ def _run(args: argparse.Namespace, opener: Opener, out: TextIO) -> None:
     if args.command == "login":
         _emit(client.login(args.email), out)
         return
+    if args.command == "session":
+        token = args.token or os.environ.get("APOLLO_SESSION")
+        if not token:
+            raise UsageError("missing APOLLO_SESSION")
+        _emit(client.resolve_session(token), out)
+        return
     raise UsageError(f"unknown command {args.command}")
 
 
@@ -74,6 +81,8 @@ def _parser() -> argparse.ArgumentParser:
     create.add_argument("email")
     session = commands.add_parser("login", help="Log in with an email address. Prints the token once.")
     session.add_argument("email")
+    current = commands.add_parser("session", help="Resolve a bearer token.")
+    current.add_argument("--token", help="Defaults to APOLLO_SESSION.")
     return parser
 
 

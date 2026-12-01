@@ -64,6 +64,17 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(json.loads(login.data.decode()), {"email": ADDRESS})
         self.assertIsNone(login.get_header("Authorization"))
 
+        def resolve_opener(request: Any, timeout: int = 30) -> _Response:
+            seen.append((request, timeout))
+            return _Response(200, {"user_id": "user-1", "email": "ada@example.com", "permissions": [], "patient_ids": []})
+
+        resolved = ApolloClient("http://apollo:8081", resolve_opener).resolve_session("example-session-token")
+        self.assertEqual(resolved["user_id"], "user-1")
+        resolve = seen[-1][0]
+        self.assertEqual(resolve.full_url, "http://apollo:8081/v1/sessions/current")
+        self.assertIsNone(resolve.data)
+        self.assertEqual(resolve.get_header("Authorization"), "Bearer example-session-token")
+
     def test_a_refusal_keeps_the_status_and_code(self) -> None:
         def opener(request: Any, timeout: int = 30) -> _Response:
             raise urllib.error.HTTPError(

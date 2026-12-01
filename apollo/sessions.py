@@ -1,9 +1,14 @@
-"""Log in.
+"""Log in and resolve a session.
 
-The call is unauthenticated. A known email, including an account with no
-user type, replaces the previous session. The database stores the SHA-256
-hash, the expiry twelve hours out, and a cleared ``session_revoked_at``.
-The plaintext token is returned once and is not logged.
+Login is unauthenticated. A known email, including an account with no user
+type, replaces the previous session. The database stores the SHA-256 hash,
+the expiry twelve hours out, and a cleared ``session_revoked_at``. The
+plaintext token is returned once and is not logged.
+
+Resolve hashes the bearer token and asks Gaia for that hash. A session is
+usable when the hash matches, ``session_revoked_at`` is null, and now is
+before ``token_expires_at``. Permissions and the patient list are read on
+that call. A missing, revoked, or expired token is the same refusal.
 """
 
 from __future__ import annotations
@@ -63,7 +68,7 @@ def login(gaia: GaiaClient, body: object, *, now: datetime, token: str) -> tuple
                 "table": "users",
                 "filters": [{"column": "id", "op": "eq", "value": user_id}],
                 "set": {
-                    "token_hash": hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                    "token_hash": token_hash(token),
                     "token_expires_at": expires_at,
                     "session_revoked_at": None,
                 },
@@ -79,6 +84,143 @@ def login(gaia: GaiaClient, body: object, *, now: datetime, token: str) -> tuple
         "permissions": permissions,
         "expires_at": expires_at,
     }
+
+
+def resolve_session(gaia: GaiaClient, authorization: str | None, *, now: datetime) -> tuple[int, dict[str, Any]]:
+    """Return who this bearer token is, or 401 when the session cannot be used."""
+    token = _bearer(authorization)
+    if token is None:
+        return _invalid()
+    try:
+        found = gaia.select(
+            {
+                "table": "users",
+                "columns": [
+                    "id",
+                    "name",
+                    "email",
+                    "user_type",
+                    "patient_id",
+                    "practice_name",
+                    "timezone",
+                    "token_expires_at",
+                    "session_revoked_at",
+                ],
+                "filters": [{"column": "token_hash", "op": "eq", "value": token_hash(token)}],
+                "limit": 1,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    rows = _rows(found)
+    if rows is None:
+        return failure(500, "internal_error", "The request could not be completed.")
+    if not rows:
+        return _invalid()
+    account = _current(rows, now)
+    if account is None:
+        return _invalid()
+    if isinstance(account, tuple) and isinstance(account[0], int):
+        return account
+    permissions = _permissions(gaia, account["user_type"])
+    if isinstance(permissions, tuple):
+        return permissions
+    patient_ids = _patient_ids(gaia, account["user_id"])
+    if isinstance(patient_ids, tuple):
+        return patient_ids
+    return 200, {**account, "permissions": permissions, "patient_ids": patient_ids}
+
+
+def token_hash(token: str) -> str:
+    """SHA-256 hex digest. Gaia stores and compares this, not the bearer token."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _bearer(authorization: str | None) -> str | None:
+    if authorization is None:
+        return None
+    scheme, separator, token = authorization.partition(" ")
+    if separator != " " or scheme.lower() != "bearer" or token == "" or " " in token:
+        return None
+    return token
+
+
+def _invalid() -> tuple[int, dict[str, Any]]:
+    return failure(401, "session_invalid", "This session is not valid.")
+
+
+def _current(rows: list[dict[str, Any]], now: datetime) -> dict[str, Any] | tuple[int, dict[str, Any]] | None:
+    if len(rows) != 1:
+        return failure(500, "internal_error", "The request could not be completed.")
+    row = rows[0]
+    user_id = row.get("id")
+    email = row.get("email")
+    user_type = row.get("user_type")
+    name = row.get("name")
+    patient_id = row.get("patient_id")
+    practice_name = row.get("practice_name")
+    timezone_name = row.get("timezone")
+    if not isinstance(user_id, str) or not isinstance(email, str):
+        return failure(500, "internal_error", "The request could not be completed.")
+    if user_type is not None and not isinstance(user_type, str):
+        return failure(500, "internal_error", "The request could not be completed.")
+    if not _optional_text(name) or not _optional_text(patient_id):
+        return failure(500, "internal_error", "The request could not be completed.")
+    if not _optional_text(practice_name) or not _optional_text(timezone_name):
+        return failure(500, "internal_error", "The request could not be completed.")
+    if row.get("session_revoked_at") is not None:
+        return None
+    expires = _timestamp(row.get("token_expires_at"))
+    if expires is None or now.astimezone(timezone.utc) >= expires:
+        return None
+    return {
+        "user_id": user_id,
+        "name": name,
+        "email": email,
+        "user_type": user_type,
+        "patient_id": patient_id,
+        "practice_name": practice_name,
+        "timezone": timezone_name,
+    }
+
+
+def _patient_ids(gaia: GaiaClient, user_id: str) -> list[str] | tuple[int, dict[str, Any]]:
+    try:
+        found = gaia.select(
+            {
+                "table": "patients",
+                "columns": ["patient_ids"],
+                "filters": [{"column": "doctor_id", "op": "eq", "value": user_id}],
+                "limit": 1,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    rows = _rows(found)
+    if rows is None or len(rows) > 1:
+        return failure(500, "internal_error", "The request could not be completed.")
+    if not rows:
+        return []
+    patient_ids = rows[0].get("patient_ids")
+    if not isinstance(patient_ids, list) or not all(isinstance(patient_id, str) for patient_id in patient_ids):
+        return failure(500, "internal_error", "The request could not be completed.")
+    return patient_ids
+
+
+def _optional_text(value: object) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.endswith("Z"):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
 
 
 def _permissions(gaia: GaiaClient, user_type: str | None) -> list[str] | tuple[int, dict[str, Any]]:

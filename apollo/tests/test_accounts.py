@@ -202,7 +202,7 @@ class CreateAccountTest(unittest.TestCase):
         missing, missing_body = _call(self.app, "GET", "/v1/accounts")
         self.assertEqual(missing, 405)
         self.assertEqual(missing_body["error"]["code"], "method_not_allowed")
-        absent, absent_body = _call(self.app, "POST", "/v1/sessions/current", {"email": STORED})
+        absent, absent_body = _call(self.app, "POST", "/v1/no-such-route", {"email": STORED})
         self.assertEqual(absent, 404)
         self.assertEqual(absent_body["error"]["code"], "not_found")
         self.assertEqual(self.gaia.calls, [])

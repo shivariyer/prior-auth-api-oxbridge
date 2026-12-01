@@ -2,8 +2,9 @@
 
 ``GET /healthz`` only checks that the process is up. It does not call Gaia.
 ``POST /v1/accounts`` creates an account and ``POST /v1/sessions`` logs in.
-Neither call reads an end-user session. Logs record the method, path,
-status, and error code. They do not record emails, tokens, or request bodies.
+``GET /v1/sessions/current`` resolves the end-user bearer token. Logs record
+the method, path, status, and error code. They do not record emails, tokens,
+or request bodies.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from gaia.allowlist import APOLLO
 from gaia.client import GaiaClient, client_from_environ
 
 from apollo.accounts import create_account, failure
-from apollo.sessions import login, new_token, utcnow
+from apollo.sessions import login, new_token, resolve_session, utcnow
 
 logger = logging.getLogger("apollo.http")
 
@@ -112,6 +113,8 @@ class App:
             except _BadRequest as exc:
                 return failure(400, "invalid_email", str(exc))
             return login(self.gaia, body, now=self.clock(), token=self.tokens())
+        if method == "GET" and path == "/v1/sessions/current":
+            return resolve_session(self.gaia, _header(environ, "AUTHORIZATION"), now=self.clock())
         if path in _PATHS:
             return failure(405, "method_not_allowed", "The method is not allowed for this route.")
         return failure(404, "not_found", "The route does not exist.")
@@ -150,6 +153,13 @@ def serve(app: App, host: str, port: int) -> None:
         server.serve_forever()
     finally:
         server.server_close()
+
+
+def _header(environ: Mapping[str, Any], name: str) -> str | None:
+    value = environ.get(f"HTTP_{name}")
+    if value is None or value == "":
+        return None
+    return value
 
 
 def _json_body(environ: Mapping[str, Any]) -> object:
