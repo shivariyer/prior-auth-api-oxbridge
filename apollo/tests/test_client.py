@@ -1,0 +1,108 @@
+"""The Apollo client calls health and CreateAccount with no bearer token."""
+
+from __future__ import annotations
+
+import io
+import json
+import unittest
+import urllib.error
+from typing import Any
+
+from apollo.client import ApolloClient, ApolloError
+
+ADDRESS = "Ada@Example.com"
+
+
+class _Response:
+    def __init__(self, status: int, body: Any) -> None:
+        self.status = status
+        self._body = json.dumps(body).encode()
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> _Response:
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+
+class ClientTest(unittest.TestCase):
+    def test_health_and_create_account_send_no_credential(self) -> None:
+        seen: list[tuple[Any, int]] = []
+
+        def opener(request: Any, timeout: int = 30) -> _Response:
+            seen.append((request, timeout))
+            if request.full_url.endswith("/healthz"):
+                return _Response(200, {"ok": True})
+            return _Response(201, {"user_id": "user-1", "email": "ada@example.com"})
+
+        client = ApolloClient("http://apollo:8081/", opener)
+        self.assertEqual(client.health(), {"ok": True})
+        created = client.create_account(ADDRESS)
+        self.assertEqual(created, {"user_id": "user-1", "email": "ada@example.com"})
+        self.assertEqual(client.base_url, "http://apollo:8081")
+        health, create = [request for request, _timeout in seen]
+        self.assertEqual(health.full_url, "http://apollo:8081/healthz")
+        self.assertIsNone(health.data)
+        self.assertIsNone(health.get_header("Authorization"))
+        self.assertEqual(create.full_url, "http://apollo:8081/v1/accounts")
+        self.assertEqual(json.loads(create.data.decode()), {"email": ADDRESS})
+        self.assertEqual(create.get_header("Content-type"), "application/json")
+        self.assertIsNone(create.get_header("Authorization"))
+        self.assertEqual([timeout for _request, timeout in seen], [30, 30])
+
+    def test_a_refusal_keeps_the_status_and_code(self) -> None:
+        def opener(request: Any, timeout: int = 30) -> _Response:
+            raise urllib.error.HTTPError(
+                request.full_url,
+                409,
+                "Conflict",
+                hdrs=None,
+                fp=io.BytesIO(
+                    json.dumps(
+                        {
+                            "error": {
+                                "code": "email_already_registered",
+                                "message": "This email is already registered.",
+                                "issues": [],
+                            }
+                        }
+                    ).encode()
+                ),
+            )
+
+        with self.assertRaises(ApolloError) as caught:
+            ApolloClient("http://apollo:8081", opener).create_account(ADDRESS)
+        error = caught.exception
+        self.assertEqual(error.status, 409)
+        self.assertEqual(error.code, "email_already_registered")
+        self.assertEqual(str(error), "email_already_registered")
+        self.assertEqual(
+            error.body(),
+            {"error": {"code": "email_already_registered", "message": "This email is already registered.", "issues": []}},
+        )
+        self.assertNotIn(ADDRESS, str(error))
+        self.assertNotIn(ADDRESS, error.message)
+        self.assertIsNone(error.__cause__)
+
+    def test_an_unreadable_or_unreachable_apollo_hides_the_body(self) -> None:
+        def refused(request: Any, timeout: int = 30) -> _Response:
+            raise urllib.error.HTTPError(request.full_url, 500, "Error", hdrs=None, fp=io.BytesIO(b"<html>secret"))
+
+        with self.assertRaises(ApolloError) as caught:
+            ApolloClient("http://apollo:8081", refused).health()
+        self.assertEqual(caught.exception.status, 500)
+        self.assertEqual(caught.exception.code, "internal_error")
+        self.assertNotIn("<html>", caught.exception.message)
+        self.assertNotIn("secret", caught.exception.message)
+
+        def down(_request: Any, timeout: int = 30) -> _Response:
+            raise urllib.error.URLError("connection refused")
+
+        with self.assertRaises(ApolloError) as caught:
+            ApolloClient("http://apollo:8081", down).create_account(ADDRESS)
+        self.assertEqual((caught.exception.status, caught.exception.code), (0, "unavailable"))
+        self.assertNotIn(ADDRESS, caught.exception.message)
+        self.assertIsNone(caught.exception.__cause__)

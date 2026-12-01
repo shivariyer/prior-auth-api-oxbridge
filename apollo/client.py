@@ -1,0 +1,88 @@
+"""HTTP client for a running Apollo.
+
+CreateAccount is unauthenticated, so this client sends no bearer token.
+"""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from typing import Any
+
+URL_ENV = "APOLLO_URL"
+Opener = Callable[..., Any]
+
+
+class ApolloError(Exception):
+    """Apollo refused the call or could not be reached.
+
+    ``status`` is the HTTP status, or 0 when Apollo did not answer. The text
+    of this exception is the error code, not the message or the response body.
+    """
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        self.status = status
+        self.code = code
+        self.message = message
+        super().__init__(code)
+
+    def body(self) -> dict[str, Any]:
+        """The shared error body, safe to print."""
+        return {"error": {"code": self.code, "message": self.message, "issues": []}}
+
+
+class ApolloClient:
+    """Health and CreateAccount."""
+
+    def __init__(self, base_url: str, opener: Opener = urllib.request.urlopen) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.opener = opener
+
+    def health(self) -> dict[str, Any]:
+        """Process check."""
+        return self._request("GET", "/healthz", None)
+
+    def create_account(self, email: str) -> dict[str, Any]:
+        """Create an account. The server trims and lowercases ``email``."""
+        return self._request("POST", "/v1/accounts", {"email": email})
+
+    def _request(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
+        headers = {}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers = {"Content-Type": "application/json"}
+        request = urllib.request.Request(self.base_url + path, data=data, method=method, headers=headers)
+        try:
+            with self.opener(request, timeout=30) as response:
+                parsed = json.load(response)
+        except urllib.error.HTTPError as error:
+            raise _refusal(error) from None
+        except urllib.error.URLError:
+            raise ApolloError(0, "unavailable", "Apollo is not reachable.") from None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ApolloError(0, "unavailable", "Apollo returned a response that cannot be read.") from None
+        if not isinstance(parsed, dict):
+            raise ApolloError(0, "unavailable", "Apollo returned a response that cannot be read.")
+        return parsed
+
+
+def _refusal(error: urllib.error.HTTPError) -> ApolloError:
+    parsed = _json_object(error)
+    body = parsed.get("error") if isinstance(parsed, dict) else None
+    if not isinstance(body, dict):
+        return ApolloError(error.code, "internal_error", "The request could not be completed.")
+    code = body.get("code")
+    message = body.get("message")
+    if not isinstance(code, str) or not isinstance(message, str):
+        return ApolloError(error.code, "internal_error", "The request could not be completed.")
+    return ApolloError(error.code, code, message)
+
+
+def _json_object(error: urllib.error.HTTPError) -> object:
+    try:
+        return json.loads(error.read().decode())
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
