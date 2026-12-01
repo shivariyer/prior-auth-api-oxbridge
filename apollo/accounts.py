@@ -20,7 +20,7 @@ _EMAIL_UNIQUE = "users_email_unique"
 
 def create_account(gaia: GaiaClient, body: object) -> tuple[int, dict[str, Any]]:
     """Insert one account. ``201`` returns ``user_id`` and the stored email."""
-    email = _email(body)
+    email = submitted_email(body)
     if isinstance(email, tuple):
         return email
     try:
@@ -54,7 +54,8 @@ def failure(status: int, code: str, message: str) -> tuple[int, dict[str, Any]]:
     return status, {"error": {"code": code, "message": message, "issues": []}}
 
 
-def _email(body: object) -> str | tuple[int, dict[str, Any]]:
+def submitted_email(body: object) -> str | tuple[int, dict[str, Any]]:
+    """The trimmed, lowercased address, or a 400 ``invalid_email`` response."""
     if not isinstance(body, dict):
         return failure(400, "invalid_email", "The request body must be an object.")
     unexpected = set(body) - {"email"}

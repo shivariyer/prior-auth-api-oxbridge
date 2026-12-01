@@ -1,9 +1,9 @@
 """HTTP entrypoint for Apollo.
 
 ``GET /healthz`` only checks that the process is up. It does not call Gaia.
-``POST /v1/accounts`` creates an account and does not read an end-user
-session. Logs record the method, path, status, and error code. They do not
-record emails, tokens, or request bodies.
+``POST /v1/accounts`` creates an account and ``POST /v1/sessions`` logs in.
+Neither call reads an end-user session. Logs record the method, path,
+status, and error code. They do not record emails, tokens, or request bodies.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import logging
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from socketserver import ThreadingMixIn
 from typing import Any
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
@@ -21,17 +22,19 @@ from gaia.allowlist import APOLLO
 from gaia.client import GaiaClient, client_from_environ
 
 from apollo.accounts import create_account, failure
+from apollo.sessions import login, new_token, utcnow
 
 logger = logging.getLogger("apollo.http")
 
 HOST_ENV = "APOLLO_HOST"
 PORT_ENV = "APOLLO_PORT"
 _MAX_BODY = 1_048_576
-_PATHS = {"/healthz", "/v1/accounts"}
+_PATHS = {"/healthz", "/v1/accounts", "/v1/sessions"}
 _PHRASES = {
     200: "OK",
     201: "Created",
     400: "Bad Request",
+    401: "Unauthorized",
     404: "Not Found",
     405: "Method Not Allowed",
     409: "Conflict",
@@ -62,10 +65,18 @@ def settings_from_environ(
 
 
 class App:
-    """WSGI application. Account creation goes to Gaia and nowhere else."""
+    """WSGI application. Accounts and sessions go to Gaia and nowhere else."""
 
-    def __init__(self, gaia: GaiaClient) -> None:
+    def __init__(
+        self,
+        gaia: GaiaClient,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        tokens: Callable[[], str] | None = None,
+    ) -> None:
         self.gaia = gaia
+        self.clock = utcnow if clock is None else clock
+        self.tokens = new_token if tokens is None else tokens
 
     def __call__(self, environ: Mapping[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
         try:
@@ -95,6 +106,12 @@ class App:
             except _BadRequest as exc:
                 return failure(400, "invalid_email", str(exc))
             return create_account(self.gaia, body)
+        if method == "POST" and path == "/v1/sessions":
+            try:
+                body = _json_body(environ)
+            except _BadRequest as exc:
+                return failure(400, "invalid_email", str(exc))
+            return login(self.gaia, body, now=self.clock(), token=self.tokens())
         if path in _PATHS:
             return failure(405, "method_not_allowed", "The method is not allowed for this route.")
         return failure(404, "not_found", "The route does not exist.")

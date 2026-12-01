@@ -73,6 +73,31 @@ class CliTest(unittest.TestCase):
         self.assertEqual(seen["content_type"], "application/json")
         self.assertEqual(seen["body"], {"email": ADDRESS})
 
+    def test_login_posts_the_email_and_prints_the_token_once(self) -> None:
+        seen: dict[str, Any] = {}
+
+        def opener(request: Any, timeout: int = 30) -> _Response:
+            seen["url"] = request.full_url
+            seen["authorization"] = request.get_header("Authorization")
+            seen["body"] = json.loads(request.data.decode())
+            return _Response(
+                200,
+                {
+                    "token": "example-session-token",
+                    "user_id": "5e6f7081-9999-4aaa-8bbb-222233334444",
+                    "user_type": None,
+                    "permissions": [],
+                    "expires_at": "2026-11-26T06:00:00Z",
+                },
+            )
+
+        stdout, code = _run(["login", ADDRESS], opener=opener)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)["token"], "example-session-token")
+        self.assertEqual(seen["url"], "http://127.0.0.1:8081/v1/sessions")
+        self.assertIsNone(seen["authorization"])
+        self.assertEqual(seen["body"], {"email": ADDRESS})
+
     def test_a_refusal_prints_the_error_body_and_not_the_email(self) -> None:
         def opener(request: Any, timeout: int = 30) -> _Response:
             body = json.dumps(

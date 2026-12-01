@@ -1,6 +1,6 @@
 """HTTP client for a running Apollo.
 
-CreateAccount is unauthenticated, so this client sends no bearer token.
+CreateAccount and Login are unauthenticated, so this client sends no bearer token.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ class ApolloError(Exception):
 
 
 class ApolloClient:
-    """Health and CreateAccount."""
+    """Health, CreateAccount, and Login."""
 
     def __init__(self, base_url: str, opener: Opener = urllib.request.urlopen) -> None:
         self.base_url = base_url.rstrip("/")
@@ -47,6 +47,10 @@ class ApolloClient:
     def create_account(self, email: str) -> dict[str, Any]:
         """Create an account. The server trims and lowercases ``email``."""
         return self._request("POST", "/v1/accounts", {"email": email})
+
+    def login(self, email: str) -> dict[str, Any]:
+        """Log in. The plaintext token is in the response and is not sent again."""
+        return self._request("POST", "/v1/sessions", {"email": email})
 
     def _request(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
         headers = {}

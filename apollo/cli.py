@@ -3,6 +3,7 @@
     docker compose up --build
     python -m apollo.cli health
     python -m apollo.cli create-account ada@example.com
+    python -m apollo.cli login ada@example.com
 """
 
 from __future__ import annotations
@@ -54,6 +55,9 @@ def _run(args: argparse.Namespace, opener: Opener, out: TextIO) -> None:
     if args.command == "create-account":
         _emit(client.create_account(args.email), out)
         return
+    if args.command == "login":
+        _emit(client.login(args.email), out)
+        return
     raise UsageError(f"unknown command {args.command}")
 
 
@@ -68,6 +72,8 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("health", help="Check that the Apollo process is up.")
     create = commands.add_parser("create-account", help="Create an account from an email address.")
     create.add_argument("email")
+    session = commands.add_parser("login", help="Log in with an email address. Prints the token once.")
+    session.add_argument("email")
     return parser
 
 
