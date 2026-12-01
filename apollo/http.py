@@ -1,0 +1,163 @@
+"""HTTP entrypoint for Apollo.
+
+``GET /healthz`` only checks that the process is up. It does not call Gaia.
+``POST /v1/accounts`` creates an account and does not read an end-user
+session. Logs record the method, path, status, and error code. They do not
+record emails, tokens, or request bodies.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from socketserver import ThreadingMixIn
+from typing import Any
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
+
+from gaia.allowlist import APOLLO
+from gaia.client import GaiaClient, client_from_environ
+
+from apollo.accounts import create_account, failure
+
+logger = logging.getLogger("apollo.http")
+
+HOST_ENV = "APOLLO_HOST"
+PORT_ENV = "APOLLO_PORT"
+_MAX_BODY = 1_048_576
+_PATHS = {"/healthz", "/v1/accounts"}
+_PHRASES = {
+    200: "OK",
+    201: "Created",
+    400: "Bad Request",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    409: "Conflict",
+    500: "Internal Server Error",
+}
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Process configuration. The Gaia token is held by ``gaia`` and is not logged."""
+
+    gaia: GaiaClient
+    host: str
+    port: int
+
+
+def settings_from_environ(
+    environ: Mapping[str, str] | None = None,
+    opener: Callable[..., Any] | None = None,
+) -> Settings:
+    """Read the Gaia address, the Apollo token, and the listen address."""
+    env = os.environ if environ is None else environ
+    host = env.get(HOST_ENV, "0.0.0.0")
+    if host == "":
+        raise ValueError(f"missing {HOST_ENV}")
+    client = client_from_environ(APOLLO, env) if opener is None else client_from_environ(APOLLO, env, opener)
+    return Settings(gaia=client, host=host, port=_port(env.get(PORT_ENV, "8081")))
+
+
+class App:
+    """WSGI application. Account creation goes to Gaia and nowhere else."""
+
+    def __init__(self, gaia: GaiaClient) -> None:
+        self.gaia = gaia
+
+    def __call__(self, environ: Mapping[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
+        try:
+            status, body = self.handle(environ)
+        except Exception:
+            status, body = failure(500, "internal_error", "The request could not be completed.")
+        payload = json.dumps(body).encode("utf-8")
+        self._log(environ, status, body)
+        phrase = _PHRASES.get(status, "Error")
+        start_response(
+            f"{status} {phrase}",
+            [
+                ("Content-Type", "application/json"),
+                ("Content-Length", str(len(payload))),
+            ],
+        )
+        return [payload]
+
+    def handle(self, environ: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        method = environ.get("REQUEST_METHOD", "")
+        path = environ.get("PATH_INFO", "")
+        if method == "GET" and path == "/healthz":
+            return 200, {"ok": True}
+        if method == "POST" and path == "/v1/accounts":
+            try:
+                body = _json_body(environ)
+            except _BadRequest as exc:
+                return failure(400, "invalid_email", str(exc))
+            return create_account(self.gaia, body)
+        if path in _PATHS:
+            return failure(405, "method_not_allowed", "The method is not allowed for this route.")
+        return failure(404, "not_found", "The route does not exist.")
+
+    def _log(self, environ: Mapping[str, Any], status: int, body: dict[str, Any]) -> None:
+        error = body.get("error")
+        code = ""
+        if isinstance(error, dict) and isinstance(error.get("code"), str):
+            code = " " + error["code"]
+        logger.info("%s %s %s%s", environ.get("REQUEST_METHOD", ""), environ.get("PATH_INFO", ""), status, code)
+
+
+class _BadRequest(Exception):
+    """The account request itself is unreadable. The text is a fixed sentence."""
+
+
+class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
+    daemon_threads = True
+
+
+class _QuietHandler(WSGIRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+
+def bind(app: App, host: str, port: int) -> ThreadingWSGIServer:
+    """Listen without serving. ``port`` 0 asks the operating system for a free port."""
+    return make_server(host, port, app, server_class=ThreadingWSGIServer, handler_class=_QuietHandler)
+
+
+def serve(app: App, host: str, port: int) -> None:
+    """Serve until the process is stopped. The listen line has no secrets."""
+    logger.info("listening on %s:%s", host, port)
+    server = bind(app, host, port)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+
+def _json_body(environ: Mapping[str, Any]) -> object:
+    raw = _read_body(environ)
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise _BadRequest("The request body is not valid JSON.") from None
+
+
+def _read_body(environ: Mapping[str, Any]) -> bytes:
+    raw_length = environ.get("CONTENT_LENGTH") or "0"
+    try:
+        length = int(raw_length)
+    except ValueError:
+        raise _BadRequest("The request body is too large.") from None
+    if length < 0 or length > _MAX_BODY:
+        raise _BadRequest("The request body is too large.")
+    return environ["wsgi.input"].read(length)
+
+
+def _port(raw: str) -> int:
+    if not raw.isdigit():
+        raise ValueError(f"{PORT_ENV} must be from 1 through 65535")
+    port = int(raw)
+    if port < 1 or port > 65535:
+        raise ValueError(f"{PORT_ENV} must be from 1 through 65535")
+    return port

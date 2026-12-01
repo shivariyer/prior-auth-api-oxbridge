@@ -1,0 +1,81 @@
+"""Create an account.
+
+The call is unauthenticated. The stored user has no type and no links: name,
+user type, patient, practice, and timezone are null. The session columns are
+left unset. Email is trimmed and lowercased before the insert. The database
+only requires that stored text to be non-empty, so an address with no ``@``
+or no dotted domain is refused here.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from gaia.client import GaiaClient, GaiaError
+
+_EMAIL = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+_EMAIL_UNIQUE = "users_email_unique"
+
+
+def create_account(gaia: GaiaClient, body: object) -> tuple[int, dict[str, Any]]:
+    """Insert one account. ``201`` returns ``user_id`` and the stored email."""
+    email = _email(body)
+    if isinstance(email, tuple):
+        return email
+    try:
+        inserted = gaia.insert(
+            {
+                "table": "users",
+                "rows": [
+                    {
+                        "email": email,
+                        "name": None,
+                        "user_type": None,
+                        "patient_id": None,
+                        "practice_name": None,
+                        "timezone": None,
+                    }
+                ],
+            }
+        )
+    except GaiaError as exc:
+        if exc.status == 409 and exc.code == "constraint_violation" and exc.constraint == _EMAIL_UNIQUE:
+            return failure(409, "email_already_registered", "This email is already registered.")
+        return failure(500, "internal_error", "The request could not be completed.")
+    row = _inserted_row(inserted)
+    if row is None:
+        return failure(500, "internal_error", "The request could not be completed.")
+    return 201, {"user_id": row["id"], "email": row["email"]}
+
+
+def failure(status: int, code: str, message: str) -> tuple[int, dict[str, Any]]:
+    """The shared error body. ``issues`` is empty until a call reports several."""
+    return status, {"error": {"code": code, "message": message, "issues": []}}
+
+
+def _email(body: object) -> str | tuple[int, dict[str, Any]]:
+    if not isinstance(body, dict):
+        return failure(400, "invalid_email", "The request body must be an object.")
+    unexpected = set(body) - {"email"}
+    if unexpected:
+        return failure(400, "invalid_email", f"unexpected field {sorted(unexpected)[0]}")
+    raw = body.get("email")
+    if not isinstance(raw, str):
+        return failure(400, "invalid_email", "Enter an email address.")
+    email = raw.strip().lower()
+    if _EMAIL.fullmatch(email) is None:
+        return failure(400, "invalid_email", "Enter an email address.")
+    return email
+
+
+def _inserted_row(inserted: object) -> dict[str, Any] | None:
+    if not isinstance(inserted, dict):
+        return None
+    rows = inserted.get("rows")
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return None
+    row = rows[0]
+    if not isinstance(row.get("id"), str) or not isinstance(row.get("email"), str):
+        return None
+    return row
