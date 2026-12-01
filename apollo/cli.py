@@ -5,6 +5,7 @@
     python -m apollo.cli create-account ada@example.com
     python -m apollo.cli login ada@example.com
     python -m apollo.cli session --token "$APOLLO_SESSION"
+    python -m apollo.cli logout --token "$APOLLO_SESSION"
 """
 
 from __future__ import annotations
@@ -60,10 +61,10 @@ def _run(args: argparse.Namespace, opener: Opener, out: TextIO) -> None:
         _emit(client.login(args.email), out)
         return
     if args.command == "session":
-        token = args.token or os.environ.get("APOLLO_SESSION")
-        if not token:
-            raise UsageError("missing APOLLO_SESSION")
-        _emit(client.resolve_session(token), out)
+        _emit(client.resolve_session(_session_token(args)), out)
+        return
+    if args.command == "logout":
+        client.logout(_session_token(args))
         return
     raise UsageError(f"unknown command {args.command}")
 
@@ -83,7 +84,16 @@ def _parser() -> argparse.ArgumentParser:
     session.add_argument("email")
     current = commands.add_parser("session", help="Resolve a bearer token.")
     current.add_argument("--token", help="Defaults to APOLLO_SESSION.")
+    sign_out = commands.add_parser("logout", help="Revoke a bearer token.")
+    sign_out.add_argument("--token", help="Defaults to APOLLO_SESSION.")
     return parser
+
+
+def _session_token(args: argparse.Namespace) -> str:
+    token = args.token or os.environ.get("APOLLO_SESSION")
+    if not token:
+        raise UsageError("missing APOLLO_SESSION")
+    return token
 
 
 def _emit(body: dict[str, Any], out: TextIO) -> None:

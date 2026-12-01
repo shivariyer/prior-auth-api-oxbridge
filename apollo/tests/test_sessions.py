@@ -66,7 +66,8 @@ def _call(
         captured["status"] = status
 
     payload = b"".join(app(environ, start_response))
-    return int(captured["status"].split()[0]), json.loads(payload)
+    parsed = None if payload == b"" else json.loads(payload)
+    return int(captured["status"].split()[0]), parsed
 
 
 class _Capture(logging.Handler):
@@ -238,6 +239,10 @@ class _Directory:
             return {"rows": [self.user]}
         return {"rows": []}
 
+    def update(self, body: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(body)
+        return {"count": 1}
+
 
 class ResolveSessionTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -353,3 +358,77 @@ class ResolveSessionTest(unittest.TestCase):
         self.assertEqual(body["error"]["code"], "method_not_allowed")
         self.assertEqual(gaia.calls, [])
         self.assertNotIn(OFFICER_TOKEN, "\n".join(self.messages))
+
+
+class LogoutTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.handler = _Capture()
+        self.messages = self.handler.messages
+        self.log = logging.getLogger("apollo.http")
+        self.log.setLevel(logging.INFO)
+        self.log.addHandler(self.handler)
+
+    def tearDown(self) -> None:
+        self.log.removeHandler(self.handler)
+
+    def _app(self, gaia: _Directory) -> App:
+        return App(gaia, clock=lambda: NOW)
+
+    def test_logout_sets_revoked_at_and_leaves_the_hash(self) -> None:
+        gaia = _Directory(_officer(), [], [])
+        status, body = _call(self._app(gaia), "DELETE", "/v1/sessions/current", authorization=f"Bearer {OFFICER_TOKEN}")
+        self.assertEqual((status, body), (204, None))
+        digest = hashlib.sha256(OFFICER_TOKEN.encode("utf-8")).hexdigest()
+        self.assertEqual(gaia.calls[0]["filters"], [{"column": "token_hash", "op": "eq", "value": digest}])
+        self.assertEqual(
+            gaia.calls[1],
+            {
+                "table": "users",
+                "filters": [{"column": "id", "op": "eq", "value": OFFICER_ID}],
+                "set": {"session_revoked_at": "2026-11-25T18:00:00Z"},
+                "require_count": 1,
+            },
+        )
+        self.assertNotIn("token_hash", gaia.calls[1]["set"])
+        self.assertNotIn(OFFICER_TOKEN, json.dumps(gaia.calls))
+        self.assertEqual(self.messages, ["DELETE /v1/sessions/current 204"])
+        self.assertNotIn(OFFICER_TOKEN, self.messages[0])
+
+    def test_a_revoked_or_missing_token_is_not_written_again(self) -> None:
+        revoked_user = _officer()
+        revoked_user["session_revoked_at"] = "2026-11-25T17:00:00Z"
+        gaia = _Directory(revoked_user, [], [])
+        status, body = _call(self._app(gaia), "DELETE", "/v1/sessions/current", authorization=f"Bearer {OFFICER_TOKEN}")
+        self.assertEqual(status, 401)
+        self.assertEqual(body["error"]["code"], "session_invalid")
+        self.assertEqual(len(gaia.calls), 1)
+        self.assertNotIn("update", json.dumps(gaia.calls))
+
+        missing, missing_body = _call(self._app(_Directory(None, [], [])), "DELETE", "/v1/sessions/current")
+        self.assertEqual(missing, 401)
+        self.assertEqual(missing_body["error"]["code"], "session_invalid")
+
+    def test_the_empty_response_has_no_json_type(self) -> None:
+        gaia = _Directory(_officer(), [], [])
+        app = self._app(gaia)
+        captured: dict[str, object] = {}
+
+        def start_response(status: str, headers: list[tuple[str, str]]) -> None:
+            captured["status"] = status
+            captured["headers"] = headers
+
+        payload = b"".join(
+            app(
+                {
+                    "REQUEST_METHOD": "DELETE",
+                    "PATH_INFO": "/v1/sessions/current",
+                    "HTTP_AUTHORIZATION": f"Bearer {OFFICER_TOKEN}",
+                    "CONTENT_LENGTH": "0",
+                    "wsgi.input": io.BytesIO(b""),
+                },
+                start_response,
+            )
+        )
+        self.assertEqual(payload, b"")
+        self.assertEqual(captured["status"], "204 No Content")
+        self.assertEqual(captured["headers"], [("Content-Length", "0")])

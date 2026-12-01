@@ -8,7 +8,8 @@ plaintext token is returned once and is not logged.
 Resolve hashes the bearer token and asks Gaia for that hash. A session is
 usable when the hash matches, ``session_revoked_at`` is null, and now is
 before ``token_expires_at``. Permissions and the patient list are read on
-that call. A missing, revoked, or expired token is the same refusal.
+that call. Logout sets ``session_revoked_at`` and leaves the hash in place
+until the next login. A missing, revoked, or expired token is the same refusal.
 """
 
 from __future__ import annotations
@@ -131,6 +132,44 @@ def resolve_session(gaia: GaiaClient, authorization: str | None, *, now: datetim
     return 200, {**account, "permissions": permissions, "patient_ids": patient_ids}
 
 
+def logout(gaia: GaiaClient, authorization: str | None, *, now: datetime) -> tuple[int, dict[str, Any] | None]:
+    """Revoke the bearer token. The stored hash stays until the next login."""
+    token = _bearer(authorization)
+    if token is None:
+        return _invalid()
+    try:
+        found = gaia.select(
+            {
+                "table": "users",
+                "columns": ["id", "token_expires_at", "session_revoked_at"],
+                "filters": [{"column": "token_hash", "op": "eq", "value": token_hash(token)}],
+                "limit": 1,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    rows = _rows(found)
+    if rows is None:
+        return failure(500, "internal_error", "The request could not be completed.")
+    if len(rows) != 1 or not _open_session(rows[0], now):
+        return _invalid()
+    user_id = rows[0].get("id")
+    if not isinstance(user_id, str):
+        return failure(500, "internal_error", "The request could not be completed.")
+    try:
+        gaia.update(
+            {
+                "table": "users",
+                "filters": [{"column": "id", "op": "eq", "value": user_id}],
+                "set": {"session_revoked_at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
+                "require_count": 1,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    return 204, None
+
+
 def token_hash(token: str) -> str:
     """SHA-256 hex digest. Gaia stores and compares this, not the bearer token."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -168,10 +207,7 @@ def _current(rows: list[dict[str, Any]], now: datetime) -> dict[str, Any] | tupl
         return failure(500, "internal_error", "The request could not be completed.")
     if not _optional_text(practice_name) or not _optional_text(timezone_name):
         return failure(500, "internal_error", "The request could not be completed.")
-    if row.get("session_revoked_at") is not None:
-        return None
-    expires = _timestamp(row.get("token_expires_at"))
-    if expires is None or now.astimezone(timezone.utc) >= expires:
+    if not _open_session(row, now):
         return None
     return {
         "user_id": user_id,
@@ -182,6 +218,13 @@ def _current(rows: list[dict[str, Any]], now: datetime) -> dict[str, Any] | tupl
         "practice_name": practice_name,
         "timezone": timezone_name,
     }
+
+
+def _open_session(row: dict[str, Any], now: datetime) -> bool:
+    if row.get("session_revoked_at") is not None:
+        return False
+    expires = _timestamp(row.get("token_expires_at"))
+    return expires is not None and now.astimezone(timezone.utc) < expires
 
 
 def _patient_ids(gaia: GaiaClient, user_id: str) -> list[str] | tuple[int, dict[str, Any]]:

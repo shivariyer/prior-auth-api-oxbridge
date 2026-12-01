@@ -2,9 +2,9 @@
 
 ``GET /healthz`` only checks that the process is up. It does not call Gaia.
 ``POST /v1/accounts`` creates an account and ``POST /v1/sessions`` logs in.
-``GET /v1/sessions/current`` resolves the end-user bearer token. Logs record
-the method, path, status, and error code. They do not record emails, tokens,
-or request bodies.
+``GET /v1/sessions/current`` resolves the end-user bearer token, and
+``DELETE`` revokes it. Logs record the method, path, status, and error code.
+They do not record emails, tokens, or request bodies.
 """
 
 from __future__ import annotations
@@ -23,17 +23,18 @@ from gaia.allowlist import APOLLO
 from gaia.client import GaiaClient, client_from_environ
 
 from apollo.accounts import create_account, failure
-from apollo.sessions import login, new_token, resolve_session, utcnow
+from apollo.sessions import login, logout, new_token, resolve_session, utcnow
 
 logger = logging.getLogger("apollo.http")
 
 HOST_ENV = "APOLLO_HOST"
 PORT_ENV = "APOLLO_PORT"
 _MAX_BODY = 1_048_576
-_PATHS = {"/healthz", "/v1/accounts", "/v1/sessions"}
+_PATHS = {"/healthz", "/v1/accounts", "/v1/sessions", "/v1/sessions/current"}
 _PHRASES = {
     200: "OK",
     201: "Created",
+    204: "No Content",
     400: "Bad Request",
     401: "Unauthorized",
     404: "Not Found",
@@ -84,19 +85,18 @@ class App:
             status, body = self.handle(environ)
         except Exception:
             status, body = failure(500, "internal_error", "The request could not be completed.")
-        payload = json.dumps(body).encode("utf-8")
+        if body is None:
+            payload = b""
+            headers = [("Content-Length", "0")]
+        else:
+            payload = json.dumps(body).encode("utf-8")
+            headers = [("Content-Type", "application/json"), ("Content-Length", str(len(payload)))]
         self._log(environ, status, body)
         phrase = _PHRASES.get(status, "Error")
-        start_response(
-            f"{status} {phrase}",
-            [
-                ("Content-Type", "application/json"),
-                ("Content-Length", str(len(payload))),
-            ],
-        )
+        start_response(f"{status} {phrase}", headers)
         return [payload]
 
-    def handle(self, environ: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+    def handle(self, environ: Mapping[str, Any]) -> tuple[int, dict[str, Any] | None]:
         method = environ.get("REQUEST_METHOD", "")
         path = environ.get("PATH_INFO", "")
         if method == "GET" and path == "/healthz":
@@ -115,12 +115,14 @@ class App:
             return login(self.gaia, body, now=self.clock(), token=self.tokens())
         if method == "GET" and path == "/v1/sessions/current":
             return resolve_session(self.gaia, _header(environ, "AUTHORIZATION"), now=self.clock())
+        if method == "DELETE" and path == "/v1/sessions/current":
+            return logout(self.gaia, _header(environ, "AUTHORIZATION"), now=self.clock())
         if path in _PATHS:
             return failure(405, "method_not_allowed", "The method is not allowed for this route.")
         return failure(404, "not_found", "The route does not exist.")
 
-    def _log(self, environ: Mapping[str, Any], status: int, body: dict[str, Any]) -> None:
-        error = body.get("error")
+    def _log(self, environ: Mapping[str, Any], status: int, body: dict[str, Any] | None) -> None:
+        error = None if body is None else body.get("error")
         code = ""
         if isinstance(error, dict) and isinstance(error.get("code"), str):
             code = " " + error["code"]

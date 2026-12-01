@@ -34,7 +34,7 @@ class ApolloError(Exception):
 
 
 class ApolloClient:
-    """Health, CreateAccount, Login, and Resolve session."""
+    """Health, CreateAccount, Login, Resolve session, and Logout."""
 
     def __init__(self, base_url: str, opener: Opener = urllib.request.urlopen) -> None:
         self.base_url = base_url.rstrip("/")
@@ -56,13 +56,18 @@ class ApolloClient:
         """Resolve a bearer token. The token is sent once and is not in the response."""
         return self._request("GET", "/v1/sessions/current", None, token=token)
 
+    def logout(self, token: str) -> None:
+        """Revoke a bearer token. A successful call has an empty body."""
+        self._request("DELETE", "/v1/sessions/current", None, token=token, empty=True)
+
     def _request(
         self,
         method: str,
         path: str,
         body: dict[str, Any] | None,
         token: str | None = None,
-    ) -> dict[str, Any]:
+        empty: bool = False,
+    ) -> Any:
         headers = {}
         data = None
         if token is not None:
@@ -73,7 +78,10 @@ class ApolloClient:
         request = urllib.request.Request(self.base_url + path, data=data, method=method, headers=headers)
         try:
             with self.opener(request, timeout=30) as response:
-                parsed = json.load(response)
+                raw = response.read()
+                if raw == b"" and empty:
+                    return None
+                parsed = json.loads(raw)
         except urllib.error.HTTPError as error:
             raise _refusal(error) from None
         except urllib.error.URLError:

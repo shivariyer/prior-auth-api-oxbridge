@@ -130,6 +130,32 @@ class CliTest(unittest.TestCase):
         self.assertEqual(missing_code, 2)
         self.assertEqual(missing, "missing APOLLO_SESSION\n")
 
+    def test_logout_sends_delete_and_prints_nothing(self) -> None:
+        seen: dict[str, Any] = {}
+
+        class _Empty:
+            def read(self) -> bytes:
+                return b""
+
+            def __enter__(self) -> _Empty:
+                return self
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+        def opener(request: Any, timeout: int = 30) -> _Empty:
+            seen["url"] = request.full_url
+            seen["method"] = request.get_method()
+            seen["authorization"] = request.get_header("Authorization")
+            return _Empty()
+
+        stdout, code = _run(["logout", "--token", "example-session-token"], opener=opener)
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout, "")
+        self.assertEqual(seen["url"], "http://127.0.0.1:8081/v1/sessions/current")
+        self.assertEqual(seen["method"], "DELETE")
+        self.assertEqual(seen["authorization"], "Bearer example-session-token")
+
     def test_a_refusal_prints_the_error_body_and_not_the_email(self) -> None:
         def opener(request: Any, timeout: int = 30) -> _Response:
             body = json.dumps(
