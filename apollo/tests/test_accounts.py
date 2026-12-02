@@ -280,16 +280,22 @@ def _person(user_id: str, token: str, user_type: str, *, disabled_at: str | None
 
 
 class _Accounts:
-    def __init__(self, users: list[dict[str, Any]]) -> None:
+    def __init__(self, users: list[dict[str, Any]], patients: dict[str, list[str]] | None = None) -> None:
         self.users = users
+        self.patients = {} if patients is None else patients
         self.calls: list[dict[str, Any]] = []
         self.error: GaiaError | None = None
+        self.transaction_error: GaiaError | None = None
 
     def select(self, body: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(body)
         column = body["filters"][0]
         if self.error is not None and column["column"] == "token_hash":
             raise self.error
+        if body["table"] == "patients":
+            if column["value"] not in self.patients:
+                return {"rows": []}
+            return {"rows": [{"patient_ids": self.patients[column["value"]]}]}
         if column["column"] == "token_hash":
             matched = [user for user in self.users if user.get("token_hash") == column["value"]]
         elif column["column"] == "id":
@@ -303,6 +309,12 @@ class _Accounts:
         if self.error is not None:
             raise self.error
         return {"count": 1}
+
+    def transaction(self, operations: list[dict[str, Any]]) -> dict[str, Any]:
+        self.calls.append({"operations": operations})
+        if self.transaction_error is not None:
+            raise self.transaction_error
+        return {"results": [{"count": 1} for _operation in operations]}
 
 
 class AccountStateTest(unittest.TestCase):
@@ -407,4 +419,107 @@ class AccountStateTest(unittest.TestCase):
         self.assertEqual(status, 500)
         self.assertEqual(body["error"]["code"], "internal_error")
         self.assertNotIn(ADMIN_TOKEN, json.dumps(body))
+
+
+class DeleteAccountTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.handler = _Capture()
+        self.log = logging.getLogger("apollo.http")
+        self.log.setLevel(logging.INFO)
+        self.log.addHandler(self.handler)
+
+    def tearDown(self) -> None:
+        self.log.removeHandler(self.handler)
+
+    def _app(self, gaia: _Accounts) -> App:
+        return App(gaia, clock=lambda: NOW)
+
+    def test_delete_removes_an_empty_patient_list_with_the_account(self) -> None:
+        gaia = _Accounts([_person(ADMIN_ID, ADMIN_TOKEN, "admin"), {"id": USER_ID}], {USER_ID: []})
+        status, body = _call(self._app(gaia), "DELETE", f"/v1/accounts/{USER_ID.upper()}/", token=ADMIN_TOKEN)
+        self.assertEqual(status, 404)
+
+        status, body = _call(self._app(gaia), "DELETE", f"/v1/accounts/{USER_ID.upper()}", token=ADMIN_TOKEN)
+        self.assertEqual((status, body), (204, None))
+        self.assertEqual(
+            gaia.calls[-1],
+            {
+                "operations": [
+                    {
+                        "op": "delete",
+                        "table": "patients",
+                        "filters": [{"column": "doctor_id", "op": "eq", "value": USER_ID}],
+                        "require_count": 1,
+                    },
+                    {
+                        "op": "delete",
+                        "table": "users",
+                        "filters": [{"column": "id", "op": "eq", "value": USER_ID}],
+                        "require_count": 1,
+                    },
+                ]
+            },
+        )
+        self.assertEqual(self.handler.messages[-1], f"DELETE /v1/accounts/{USER_ID.upper()} 204")
+        self.assertNotIn(ADMIN_TOKEN, self.handler.messages[-1])
+
+        alone = _Accounts([_person(ADMIN_ID, ADMIN_TOKEN, "admin")])
+        own, own_body = _call(self._app(alone), "DELETE", f"/v1/accounts/{ADMIN_ID}", token=ADMIN_TOKEN)
+        self.assertEqual((own, own_body), (204, None))
+        self.assertEqual([step["table"] for step in alone.calls[-1]["operations"]], ["users"])
+
+    def test_a_non_empty_list_or_an_audit_reference_deletes_nothing(self) -> None:
+        patient = "6b9f1c2a-1111-4222-8333-444455556666"
+        gaia = _Accounts([_person(ADMIN_ID, ADMIN_TOKEN, "admin"), {"id": USER_ID}], {USER_ID: [patient]})
+        status, body = _call(self._app(gaia), "DELETE", f"/v1/accounts/{USER_ID}", token=ADMIN_TOKEN)
+        self.assertEqual(status, 409)
+        self.assertEqual(body["error"]["code"], "account_in_use")
+        self.assertEqual(body["error"]["message"], "This account is named by a request or a workflow row, or its patient list is not empty.")
+        self.assertNotIn(patient, json.dumps(body))
+        self.assertNotIn("operations", json.dumps(gaia.calls))
+
+        referenced = _Accounts([_person(ADMIN_ID, ADMIN_TOKEN, "admin"), {"id": USER_ID}])
+        referenced.transaction_error = GaiaError(
+            409,
+            "constraint_violation",
+            "The statement violates a constraint.",
+            "requests_requester_id_fkey",
+        )
+        blocked, blocked_body = _call(self._app(referenced), "DELETE", f"/v1/accounts/{USER_ID}", token=ADMIN_TOKEN)
+        self.assertEqual(blocked, 409)
+        self.assertEqual(blocked_body["error"]["code"], "account_in_use")
+        self.assertNotIn("fkey", json.dumps(blocked_body))
+        self.assertNotIn(ADMIN_TOKEN, json.dumps(blocked_body))
+
+    def test_a_caller_who_is_not_an_admin_does_not_read_the_account(self) -> None:
+        gaia = _Accounts(
+            [
+                _person(OFFICER_ID, OFFICER_TOKEN, "officer"),
+                _person(ADMIN_ID, ADMIN_TOKEN, "admin"),
+                {"id": USER_ID},
+            ]
+        )
+        status, body = _call(self._app(gaia), "DELETE", f"/v1/accounts/{USER_ID}", token=OFFICER_TOKEN)
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"]["code"], "permission_denied")
+        self.assertEqual(body["error"]["message"], "Only an admin may delete an account.")
+        self.assertEqual([call["filters"][0]["column"] for call in gaia.calls], ["token_hash"])
+
+        unknown, unknown_body = _call(
+            self._app(gaia),
+            "DELETE",
+            "/v1/accounts/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(unknown, 404)
+        self.assertEqual(unknown_body["error"]["code"], "unknown_user")
+        self.assertNotIn("patients", json.dumps(gaia.calls))
+
+        shape, shape_body = _call(self._app(gaia), "DELETE", "/v1/accounts/not-a-uuid", token=ADMIN_TOKEN)
+        self.assertEqual(shape, 404)
+        self.assertEqual(shape_body["error"]["code"], "not_found")
+
+        posted, posted_body = _call(self._app(gaia), "POST", f"/v1/accounts/{USER_ID}", token=ADMIN_TOKEN)
+        self.assertEqual(posted, 405)
+        self.assertEqual(posted_body["error"]["code"], "method_not_allowed")
         self.assertNotIn("reachable", json.dumps(body))

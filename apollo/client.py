@@ -61,6 +61,11 @@ class ApolloClient:
         """Revoke a bearer token. A successful call has an empty body."""
         self._request("DELETE", "/v1/sessions/current", None, token=token, empty=True)
 
+    def delete_account(self, token: str, user_id: str) -> None:
+        """Delete an account. A successful call has an empty body."""
+        path = "/v1/accounts/" + urllib.parse.quote(user_id, safe="")
+        self._request("DELETE", path, None, token=token, empty=True)
+
     def disable_account(self, token: str, user_id: str) -> None:
         """Disable an account. A successful call has an empty body."""
         path = "/v1/accounts/" + urllib.parse.quote(user_id, safe="") + "/disable"

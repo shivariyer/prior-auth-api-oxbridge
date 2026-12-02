@@ -1,4 +1,4 @@
-"""Create, disable, and enable an account.
+"""Create, delete, disable, and enable an account.
 
 Create is unauthenticated. The stored user has no type and no links: name,
 user type, patient, practice, and timezone are null. The session columns are
@@ -6,9 +6,11 @@ left unset. Email is trimmed and lowercased before the insert. The database
 only requires that stored text to be non-empty, so an address with no ``@``
 or no dotted domain is refused here.
 
-Disable and enable require an admin session. Disable sets ``disabled_at`` and
-revokes the current session. The row stays. Enable clears ``disabled_at`` and
-leaves that revoked session in place.
+Delete, disable, and enable require an admin session. Delete removes an empty
+patient list in the same transaction as the account. A non-empty list, or an
+account named by a request or a workflow row, stays. Disable sets
+``disabled_at`` and revokes the current session. The row stays. Enable clears
+``disabled_at`` and leaves that revoked session in place.
 """
 
 from __future__ import annotations
@@ -21,6 +23,15 @@ from gaia.client import GaiaClient, GaiaError
 
 _EMAIL = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 _EMAIL_UNIQUE = "users_email_unique"
+_IN_USE = "This account is named by a request or a workflow row, or its patient list is not empty."
+_IN_USE_CONSTRAINTS = frozenset(
+    {
+        "patients_doctor_id_fkey",
+        "requests_requester_id_fkey",
+        "requests_last_reviewed_by_fkey",
+        "request_workflows_assigned_to_fkey",
+    }
+)
 
 
 def create_account(gaia: GaiaClient, body: object) -> tuple[int, dict[str, Any]]:
@@ -52,6 +63,66 @@ def create_account(gaia: GaiaClient, body: object) -> tuple[int, dict[str, Any]]
     if row is None:
         return failure(500, "internal_error", "The request could not be completed.")
     return 201, {"user_id": row["id"], "email": row["email"]}
+
+
+def delete_account(
+    gaia: GaiaClient,
+    authorization: str | None,
+    user_id: str,
+    *,
+    now: datetime,
+) -> tuple[int, dict[str, Any] | None]:
+    """Delete an account. A non-empty patient list or an audit reference deletes nothing."""
+    caller = _admin(gaia, authorization, now, "delete")
+    if isinstance(caller, tuple):
+        return caller
+    try:
+        found = gaia.select(
+            {
+                "table": "users",
+                "columns": ["id"],
+                "filters": [{"column": "id", "op": "eq", "value": user_id}],
+                "limit": 1,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    rows = _selected_rows(found)
+    if rows is None or len(rows) > 1:
+        return failure(500, "internal_error", "The request could not be completed.")
+    if not rows:
+        return failure(404, "unknown_user", "This account does not exist.")
+    patients = _patient_list(gaia, user_id)
+    if isinstance(patients, tuple):
+        # This is a failure tuple.
+        return patients
+    operations: list[dict[str, Any]] = []
+    if patients is not None:
+        # If not None, then `patients` is an empty list.
+        operations.append(
+            {
+                "op": "delete",
+                "table": "patients",
+                "filters": [{"column": "doctor_id", "op": "eq", "value": user_id}],
+                "require_count": 1,
+            }
+        )
+    operations.append(
+        {
+            "op": "delete",
+            "table": "users",
+            "filters": [{"column": "id", "op": "eq", "value": user_id}],
+            "require_count": 1,
+        }
+    )
+    try:
+        gaia.transaction(operations)
+    except GaiaError as exc:
+        if exc.status == 409 and exc.code == "constraint_violation" and exc.constraint in _IN_USE_CONSTRAINTS:
+            # This would happen if the account is named by a request or a workflow row.
+            return failure(409, "account_in_use", _IN_USE)
+        return failure(500, "internal_error", "The request could not be completed.")
+    return 204, None
 
 
 def disable_account(
@@ -105,14 +176,9 @@ def _set_disabled(
     now: datetime,
     disabling: bool,
 ) -> tuple[int, dict[str, Any] | None]:
-    from apollo.sessions import _session_user
-
-    caller = _session_user(gaia, authorization, now)
+    caller = _admin(gaia, authorization, now, "disable" if disabling else "enable")
     if isinstance(caller, tuple):
         return caller
-    if caller["user_type"] != "admin":
-        action = "disable" if disabling else "enable"
-        return failure(403, "permission_denied", f"Only an admin may {action} an account.")
     try:
         found = gaia.select(
             {
@@ -148,6 +214,48 @@ def _set_disabled(
     except GaiaError:
         return failure(500, "internal_error", "The request could not be completed.")
     return 204, None
+
+
+def _admin(
+    gaia: GaiaClient,
+    authorization: str | None,
+    now: datetime,
+    action: str,
+) -> dict[str, Any] | tuple[int, dict[str, Any]]:
+    from apollo.sessions import _session_user
+
+    caller = _session_user(gaia, authorization, now)
+    if isinstance(caller, tuple):
+        return caller
+    if caller["user_type"] != "admin":
+        return failure(403, "permission_denied", f"Only an admin may {action} an account.")
+    return caller
+
+
+def _patient_list(gaia: GaiaClient, user_id: str) -> list[str] | None | tuple[int, dict[str, Any]]:
+    """The account's patient list, ``None`` when it has no ``patients`` row, or an error."""
+    try:
+        found = gaia.select(
+            {
+                "table": "patients",
+                "columns": ["patient_ids"],
+                "filters": [{"column": "doctor_id", "op": "eq", "value": user_id}],
+                "limit": 1,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    rows = _selected_rows(found)
+    if rows is None or len(rows) > 1:
+        return failure(500, "internal_error", "The request could not be completed.")
+    if not rows:
+        return None
+    patient_ids = rows[0].get("patient_ids")
+    if not isinstance(patient_ids, list) or not all(isinstance(patient_id, str) for patient_id in patient_ids):
+        return failure(500, "internal_error", "The request could not be completed.")
+    if patient_ids:
+        return failure(409, "account_in_use", _IN_USE)
+    return patient_ids
 
 
 def _selected_rows(selected: object) -> list[dict[str, Any]] | None:

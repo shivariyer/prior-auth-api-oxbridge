@@ -1,8 +1,9 @@
 """HTTP entrypoint for Apollo.
 
 ``GET /healthz`` only checks that the process is up. It does not call Gaia.
-``POST /v1/accounts`` creates an account. ``POST /v1/accounts/{user_id}/disable``
-and ``enable`` change whether that account can log in. ``POST /v1/sessions`` logs in.
+``POST /v1/accounts`` creates an account. ``DELETE /v1/accounts/{user_id}``
+removes one. ``POST /v1/accounts/{user_id}/disable`` and ``enable`` change
+whether that account can log in. ``POST /v1/sessions`` logs in.
 ``GET /v1/sessions/current`` resolves the end-user bearer token, and
 ``DELETE`` revokes it. ``GET /v1/users/{user_id}/permissions`` reads one
 account. Logs record the method, path, status, and error code. They do not
@@ -25,7 +26,7 @@ from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 from gaia.allowlist import APOLLO
 from gaia.client import GaiaClient, client_from_environ
 
-from apollo.accounts import create_account, disable_account, enable_account, failure
+from apollo.accounts import create_account, delete_account, disable_account, enable_account, failure
 from apollo.sessions import get_permissions, login, logout, new_token, resolve_session, utcnow
 
 logger = logging.getLogger("apollo.http")
@@ -39,6 +40,9 @@ _USER_PERMISSIONS = re.compile(
 )
 _ACCOUNT_STATE = re.compile(
     r"^/v1/accounts/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/(disable|enable)$"
+)
+_ACCOUNT = re.compile(
+    r"^/v1/accounts/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
 )
 _PHRASES = {
     200: "OK",
@@ -125,6 +129,11 @@ class App:
             if account_state.group(2) == "disable":
                 return disable_account(self.gaia, _header(environ, "AUTHORIZATION"), user_id, now=self.clock())
             return enable_account(self.gaia, _header(environ, "AUTHORIZATION"), user_id, now=self.clock())
+        account = _ACCOUNT.fullmatch(path)
+        if account is not None:
+            if method != "DELETE":
+                return failure(405, "method_not_allowed", "The method is not allowed for this route.")
+            return delete_account(self.gaia, _header(environ, "AUTHORIZATION"), account.group(1).lower(), now=self.clock())
         if method == "POST" and path == "/v1/sessions":
             try:
                 body = _json_body(environ)

@@ -133,11 +133,13 @@ class ClientTest(unittest.TestCase):
 
         user_id = "5e6f7081-9999-4aaa-8bbb-222233334444"
         client = ApolloClient("http://apollo:8081", opener)
+        self.assertIsNone(client.delete_account("example-admin-token", user_id))
         self.assertIsNone(client.disable_account("example-admin-token", user_id))
         self.assertIsNone(client.enable_account("example-admin-token", user_id))
-        self.assertEqual(seen[0].full_url, f"http://apollo:8081/v1/accounts/{user_id}/disable")
-        self.assertEqual(seen[1].full_url, f"http://apollo:8081/v1/accounts/{user_id}/enable")
-        self.assertEqual([request.get_method() for request in seen], ["POST", "POST"])
+        self.assertEqual(seen[0].full_url, f"http://apollo:8081/v1/accounts/{user_id}")
+        self.assertEqual(seen[1].full_url, f"http://apollo:8081/v1/accounts/{user_id}/disable")
+        self.assertEqual(seen[2].full_url, f"http://apollo:8081/v1/accounts/{user_id}/enable")
+        self.assertEqual([request.get_method() for request in seen], ["DELETE", "POST", "POST"])
         self.assertEqual(seen[0].get_header("Authorization"), "Bearer example-admin-token")
         self.assertIsNone(seen[0].data)
 
