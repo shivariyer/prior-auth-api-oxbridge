@@ -5,7 +5,7 @@ The language of Oxbridge utilization management: who asks the plan to cover plan
 ## People and access
 
 **Account**:
-An email address that is allowed to log in.
+An email address that may log in. While disabled, it keeps its row and cannot log in until an admin enables it.
 _Avoid_: user, login, credential
 
 **Session**:

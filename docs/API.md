@@ -345,6 +345,9 @@ Propylon exposes no API. The browser sends it an `HttpOnly` session cookie. Prop
 Identity. Base URL `http://apollo.localhost`.
 
 - [CreateAccount](#createaccount)
+- [DeleteAccount](#deleteaccount)
+- [DisableAccount](#disableaccount)
+- [EnableAccount](#enableaccount)
 - [Login](#login)
 - [Logout](#logout)
 - [GetPermissions](#getpermissions)
@@ -356,7 +359,7 @@ Identity. Base URL `http://apollo.localhost`.
 
 `POST /v1/accounts`
 
-Unauthenticated. Creates a user with no user type and no patient list. Email is trimmed and lowercased.
+Unauthenticated. Creates an enabled user with no user type and no patient list. Email is trimmed and lowercased.
 
 Arguments:
 
@@ -390,11 +393,107 @@ Content-Type: application/json
 }
 ```
 
+### DeleteAccount
+
+`DELETE /v1/accounts/{user_id}`
+
+Requires an admin's bearer token. The path may name the caller's own account. Deletes that account. An officer or reviewer whose patient list is empty loses that `patients` row in the same transaction. An account named by a request or a workflow row stays. An account whose patient list is non-empty stays too, and so does that list.
+
+Arguments:
+
+- `user_id` (path, required) — the account to delete.
+
+Returns:
+
+- **204** — empty body.
+- **401** `session_invalid` — `error.code`, `error.message`.
+- **403** — `error.code`, `error.message`. The caller is not an admin.
+- **404** — `error.code`, `error.message`. Unknown `user_id`.
+- **409** `account_in_use` — `error.code`, `error.message`. The account is named by a request or a workflow row, or its patient list is non-empty. Nothing is deleted.
+
+Example call:
+
+```http
+DELETE /v1/accounts/5e6f7081-9999-4aaa-8bbb-222233334444 HTTP/1.1
+Host: apollo.localhost
+Authorization: Bearer example-admin-token
+```
+
+Example return:
+
+```http
+HTTP/1.1 204 No Content
+```
+
+### DisableAccount
+
+`POST /v1/accounts/{user_id}/disable`
+
+Requires an admin's bearer token. The path may name the caller's own account. Sets `disabled_at` and revokes the current session. The `users` row stays. Login fails, and any Apollo call that presents that account's bearer token fails, until an admin enables the account. A disabled account is enabled by a different admin, because its own session is no longer usable. Disabling an account that is already disabled leaves the row as it is.
+
+Arguments:
+
+- `user_id` (path, required) — the account to disable.
+
+Returns:
+
+- **204** — empty body.
+- **401** `session_invalid` — `error.code`, `error.message`.
+- **403** — `error.code`, `error.message`. The caller is not an admin.
+- **403** `account_disabled` — `error.code`, `error.message`. The caller's own account is disabled.
+- **404** — `error.code`, `error.message`. Unknown `user_id`.
+
+Example call:
+
+```http
+POST /v1/accounts/5e6f7081-9999-4aaa-8bbb-222233334444/disable HTTP/1.1
+Host: apollo.localhost
+Authorization: Bearer example-admin-token
+```
+
+Example return:
+
+```http
+HTTP/1.1 204 No Content
+```
+
+### EnableAccount
+
+`POST /v1/accounts/{user_id}/enable`
+
+Requires an admin's bearer token. Clears `disabled_at`. The account can log in again. This call does not issue a session, and the session revoked by Disable stays revoked. Enabling an account that is already enabled leaves the row as it is.
+
+Arguments:
+
+- `user_id` (path, required) — the account to enable.
+
+Returns:
+
+- **204** — empty body.
+- **401** `session_invalid` — `error.code`, `error.message`.
+- **403** — `error.code`, `error.message`. The caller is not an admin.
+- **403** `account_disabled` — `error.code`, `error.message`. The caller's own account is disabled.
+- **404** — `error.code`, `error.message`. Unknown `user_id`.
+
+Example call:
+
+```http
+POST /v1/accounts/5e6f7081-9999-4aaa-8bbb-222233334444/enable HTTP/1.1
+Host: apollo.localhost
+Authorization: Bearer example-admin-token
+```
+
+Example return:
+
+```http
+HTTP/1.1 204 No Content
+```
+
 ### Login
 
 `POST /v1/sessions`
 
-Unauthenticated. Succeeds when the email matches a user, including a user with no user type. Fails when the email is unknown. A new login replaces the previous token, so an account has one session. The token lasts 12 hours. The database stores only its hash.
+Unauthenticated. Succeeds when the email matches an enabled user, including a user with no user type. Fails when the email is unknown. A disabled account fails and does not replace the session. A new login replaces the previous token, so an account has one session. The token lasts 12 hours. The database stores only its hash.
 
 Arguments:
 
@@ -406,6 +505,7 @@ Returns:
 
 - **200** — `token` (`text`), `user_id` (`uuid`), `user_type` (`text`, nullable), `permissions` (`text[]`), `expires_at` (`timestamptz`).
 - **401** `unknown_email` — `error.code`, `error.message`.
+- **403** `account_disabled` — `error.code`, `error.message`. The account is disabled.
 
 Example call. This account has no user type yet.
 
@@ -631,6 +731,7 @@ Returns:
 
 - **200** — the [GetPermissions](#getpermissions) body: `user_id`, `name`, `email`, `user_type`, `permissions`, `patient_id`, `practice_name`, `timezone`, `patient_ids`.
 - **401** `session_invalid` — `error.code`, `error.message`. The token is unknown, revoked, or past `token_expires_at`.
+- **403** `account_disabled` — `error.code`, `error.message`. The account is disabled.
 
 Example call:
 
@@ -930,7 +1031,7 @@ Arguments:
 
 - `operations` (array, required) — each object has `op` (`text`, required: `select`, `insert`, `update`, or `delete`) and the arguments of that operation. The operations run in order in one database transaction. A constraint failure or a `require_count` mismatch rolls the whole transaction back. The response is the per-operation results in order.
 
-[SubmitRequest](#submitrequest), a `decide` [UpdateRequest](#updaterequest), [SetPermissions](#setpermissions), and expiry use this call.
+[SubmitRequest](#submitrequest), a `decide` [UpdateRequest](#updaterequest), [SetPermissions](#setpermissions), [DeleteAccount](#deleteaccount), and expiry use this call.
 
 Returns:
 

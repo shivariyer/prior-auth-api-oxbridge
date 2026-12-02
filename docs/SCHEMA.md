@@ -12,6 +12,7 @@
 - `token_hash` (`text`, unique, nullable) — Hash of the current bearer token. One session per account.
 - `token_expires_at` (`timestamptz`, nullable) — When the current session expires. Twelve hours from login.
 - `session_revoked_at` (`timestamptz`, nullable) — Set by logout. A session is usable only while this is null and the token has not expired.
+- `disabled_at` (`timestamptz`, nullable) — Set by Disable, which also revokes the current session. Null while the account may log in. Login fails while this is set, and so does any call that presents the account's bearer token. Enable clears it and leaves the revoked session in place. The row stays.
 - `created_at` (`timestamptz`, required) — When the account was created.
 
 ## permissions

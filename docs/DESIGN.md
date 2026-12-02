@@ -14,7 +14,7 @@ Four application services run as containers on a local [kind](https://kind.sigs.
 | --- | --- | --- |
 | Prior authorization | Milo | Accept submissions, run the queue, record decisions, redact by permission, write the audit trail. |
 | UI | Propylon | Browser screens for the four groups. A client of Apollo and Milo. |
-| Identity | Apollo | Create an account, log in, log out, read and replace permissions. |
+| Identity | Apollo | Create an account, log in, log out, read and replace permissions, delete an account, and enable or disable an account. |
 | Storage | Gaia | The only service that talks to PostgreSQL. |
 
 PostgreSQL is infrastructure inside the cluster, not a fifth application.
@@ -123,7 +123,7 @@ sequenceDiagram
 
 **Milo** is the deep module. Callers learn a short list of operations. Behind them sit filing rules, the queue, treating-relationship exclusions, per-line decisions, status derivation, redaction, idempotency, and the audit trail.
 
-**Apollo** answers "who is this session, and what may they do?" It does not know what an authorization request is. Other services forward the caller's bearer token to Apollo. They do not trust a user id sent by the client. Only an admin may delete an account. Apollo checks that session before it asks Gaia to delete the `users` row. An account that still has a patient list loses that list in the same transaction. An account named by a request or a workflow row stays, because those rows are the audit record.
+**Apollo** answers "who is this session, and what may they do?" It does not know what an authorization request is. Other services forward the caller's bearer token to Apollo. They do not trust a user id sent by the client. Only an admin may delete, disable, or enable an account. Apollo checks that session before it asks Gaia to change the `users` row. Delete refuses an account named by a request or a workflow row, and an account whose patient list is non-empty. An empty patient list is removed in the same transaction as the account. A disabled account keeps its row. It cannot log in, and its current session stops working, until an admin enables it.
 
 **Gaia** is the only SQL speaker. Its interface is select, insert, update, delete of a `patients` or `users` row, and a transaction of those. It hides SQL, the allowlist, database roles, and transactions. It does not know filing rules or permissions. That ignorance is safe only because of the walls in section 3.4.
 
@@ -176,7 +176,7 @@ PostgreSQL persistence uses a PersistentVolumeClaim. The kind cluster setup incl
 
 ### 3.5 Request path in one paragraph
 
-The caller presents a bearer token. Milo resolves it with Apollo. If the session is missing or revoked, the answer is 401. If the permission is missing, the answer is 403. If the caller asks for a specific request they are not allowed to see, the answer is 404, so existence does not leak. Milo then reads or writes through Gaia and returns the projection that permission allows.
+The caller presents a bearer token. Milo resolves it with Apollo. If the session is missing or revoked, the answer is 401. If the account is disabled, the answer is 403. If the permission is missing, the answer is 403. If the caller asks for a specific request they are not allowed to see, the answer is 404, so existence does not leak. Milo then reads or writes through Gaia and returns the projection that permission allows.
 
 ## 4. Permissions
 
@@ -217,7 +217,7 @@ Propylon is a server-rendered client. The browser sends the session cookie to Pr
 | Screen | Who | What it does |
 | --- | --- | --- |
 | Create account | Anonymous | Email field. Shows the success or the "already registered" error |
-| Log in | Anonymous | Email field. On success, routes by user type. An account with no type sees a page that says an admin has to grant access |
+| Log in | Anonymous | Email field. On success, routes by user type. An account with no type sees a page that says an admin has to grant access. A disabled account sees a page that says an admin has to enable it |
 | Log out | Any session | Calls Logout and clears the cookie |
 | My requests | Member | Lists ViewRequest results in the member projection. Each procedure shows approved, denied, or pending |
 | New submission | Officer | Form for patient, diagnosis, date of service, optional note, and procedure lines. On 422, shows every issue next to the field named. On 201, shows the new pending request |
@@ -225,7 +225,7 @@ Propylon is a server-rendered client. The browser sends the session cookie to Pr
 | Queue | Reviewer | Lists `queue=unassigned`. A request for a patient on this reviewer's list is absent. Pick up posts `pick_up` |
 | My assignments | Reviewer | Lists `assigned_to=me`. The decision form has one control per line and a reason box that is required when the line is denied. Submit posts `decide` once |
 | All requests | Admin | Lists every status. Opening one is a ViewRequest and includes the audit trail. The reassign control posts `reassign` |
-| Accounts | Admin | Sets user type, and for an officer the practice name, timezone, and patient list. For a reviewer, the patient list is who they treat |
+| Accounts | Admin | Sets user type, and for an officer the practice name, timezone, and patient list. For a reviewer, the patient list is who they treat. Deletes an account that no request or workflow row names and whose patient list is empty. Disables and enables an account. A disabled account keeps its row and cannot log in until it is enabled |
 
 ### Partners
 
