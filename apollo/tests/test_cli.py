@@ -176,6 +176,41 @@ class CliTest(unittest.TestCase):
         self.assertEqual(missing_code, 2)
         self.assertEqual(missing, "missing APOLLO_SESSION\n")
 
+    def test_disable_and_enable_print_nothing(self) -> None:
+        seen: list[dict[str, Any]] = []
+        user_id = "5e6f7081-9999-4aaa-8bbb-222233334444"
+
+        class _Empty:
+            def read(self) -> bytes:
+                return b""
+
+            def __enter__(self) -> _Empty:
+                return self
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+        def opener(request: Any, timeout: int = 30) -> _Empty:
+            seen.append(
+                {
+                    "url": request.full_url,
+                    "method": request.get_method(),
+                    "authorization": request.get_header("Authorization"),
+                }
+            )
+            return _Empty()
+
+        disabled, disabled_code = _run(["disable", user_id, "--token", "example-admin-token"], opener=opener)
+        enabled, enabled_code = _run(["enable", user_id, "--token", "example-admin-token"], opener=opener)
+        self.assertEqual((disabled_code, enabled_code), (0, 0))
+        self.assertEqual(disabled, "")
+        self.assertEqual(enabled, "")
+        self.assertEqual(seen[0]["url"], f"http://127.0.0.1:8081/v1/accounts/{user_id}/disable")
+        self.assertEqual(seen[1]["url"], f"http://127.0.0.1:8081/v1/accounts/{user_id}/enable")
+        self.assertEqual(seen[0]["method"], "POST")
+        self.assertEqual(seen[0]["authorization"], "Bearer example-admin-token")
+        self.assertNotIn("example-admin-token", disabled)
+
     def test_a_refusal_prints_the_error_body_and_not_the_email(self) -> None:
         def opener(request: Any, timeout: int = 30) -> _Response:
             body = json.dumps(

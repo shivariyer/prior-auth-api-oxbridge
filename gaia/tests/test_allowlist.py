@@ -26,6 +26,7 @@ class AllowlistTest(unittest.TestCase):
         self.assertIn("token_hash", names(APOLLO, "users"))
         self.assertIn("token_expires_at", names(APOLLO, "users"))
         self.assertIn("session_revoked_at", names(APOLLO, "users"))
+        self.assertIn("disabled_at", names(APOLLO, "users", write=True))
         self.assertEqual(
             names(APOLLO, "permissions", write=True),
             ("user_type", "permissions"),
@@ -68,7 +69,7 @@ class AllowlistTest(unittest.TestCase):
                 "created_at",
             ),
         )
-        for secret in ("token_hash", "token_expires_at", "session_revoked_at"):
+        for secret in ("token_hash", "token_expires_at", "session_revoked_at", "disabled_at"):
             with self.assertRaises(AllowlistError):
                 columns(MILO, "users", [secret])
         self.assertEqual(names(MILO, "patients")[0], "doctor_id")

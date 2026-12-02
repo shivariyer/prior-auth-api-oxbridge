@@ -1,15 +1,20 @@
-"""Create an account.
+"""Create, disable, and enable an account.
 
-The call is unauthenticated. The stored user has no type and no links: name,
+Create is unauthenticated. The stored user has no type and no links: name,
 user type, patient, practice, and timezone are null. The session columns are
 left unset. Email is trimmed and lowercased before the insert. The database
 only requires that stored text to be non-empty, so an address with no ``@``
 or no dotted domain is refused here.
+
+Disable and enable require an admin session. Disable sets ``disabled_at`` and
+revokes the current session. The row stays. Enable clears ``disabled_at`` and
+leaves that revoked session in place.
 """
 
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 from gaia.client import GaiaClient, GaiaError
@@ -49,6 +54,28 @@ def create_account(gaia: GaiaClient, body: object) -> tuple[int, dict[str, Any]]
     return 201, {"user_id": row["id"], "email": row["email"]}
 
 
+def disable_account(
+    gaia: GaiaClient,
+    authorization: str | None,
+    user_id: str,
+    *,
+    now: datetime,
+) -> tuple[int, dict[str, Any] | None]:
+    """Disable an account. An account that is already disabled is left as it is."""
+    return _set_disabled(gaia, authorization, user_id, now=now, disabling=True)
+
+
+def enable_account(
+    gaia: GaiaClient,
+    authorization: str | None,
+    user_id: str,
+    *,
+    now: datetime,
+) -> tuple[int, dict[str, Any] | None]:
+    """Enable an account. An account that is already enabled is left as it is."""
+    return _set_disabled(gaia, authorization, user_id, now=now, disabling=False)
+
+
 def failure(status: int, code: str, message: str) -> tuple[int, dict[str, Any]]:
     """The shared error body. ``issues`` is empty until a call reports several."""
     return status, {"error": {"code": code, "message": message, "issues": []}}
@@ -68,6 +95,68 @@ def submitted_email(body: object) -> str | tuple[int, dict[str, Any]]:
     if _EMAIL.fullmatch(email) is None:
         return failure(400, "invalid_email", "Enter an email address.")
     return email
+
+
+def _set_disabled(
+    gaia: GaiaClient,
+    authorization: str | None,
+    user_id: str,
+    *,
+    now: datetime,
+    disabling: bool,
+) -> tuple[int, dict[str, Any] | None]:
+    from apollo.sessions import _session_user
+
+    caller = _session_user(gaia, authorization, now)
+    if isinstance(caller, tuple):
+        return caller
+    if caller["user_type"] != "admin":
+        action = "disable" if disabling else "enable"
+        return failure(403, "permission_denied", f"Only an admin may {action} an account.")
+    try:
+        found = gaia.select(
+            {
+                "table": "users",
+                "columns": ["id", "disabled_at"],
+                "filters": [{"column": "id", "op": "eq", "value": user_id}],
+                "limit": 1,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    rows = _selected_rows(found)
+    if rows is None or len(rows) > 1:
+        return failure(500, "internal_error", "The request could not be completed.")
+    if not rows:
+        return failure(404, "unknown_user", "This account does not exist.")
+    disabled_at = rows[0].get("disabled_at")
+    if (disabled_at is not None) == disabling:
+        return 204, None
+    if disabled_at is not None and not isinstance(disabled_at, str):
+        return failure(500, "internal_error", "The request could not be completed.")
+    stamp = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    changes: dict[str, Any] = {"disabled_at": stamp, "session_revoked_at": stamp} if disabling else {"disabled_at": None}
+    try:
+        gaia.update(
+            {
+                "table": "users",
+                "filters": [{"column": "id", "op": "eq", "value": user_id}],
+                "set": changes,
+                "require_count": 1,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    return 204, None
+
+
+def _selected_rows(selected: object) -> list[dict[str, Any]] | None:
+    if not isinstance(selected, dict):
+        return None
+    rows = selected.get("rows")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None
+    return rows
 
 
 def _inserted_row(inserted: object) -> dict[str, Any] | None:

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
 import threading
 import unittest
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any
 
 from gaia.auth import APOLLO_TOKEN_ENV
@@ -84,7 +86,8 @@ def _call(
         captured["status"] = status
 
     payload = b"".join(app(environ, start_response))
-    return int(captured["status"].split()[0]), json.loads(payload)
+    parsed = None if payload == b"" else json.loads(payload)
+    return int(captured["status"].split()[0]), parsed
 
 
 class _Capture(logging.Handler):
@@ -250,3 +253,158 @@ class SettingsTest(unittest.TestCase):
                 {URL_ENV: "http://gaia:8080", APOLLO_TOKEN_ENV: TOKEN, PORT_ENV: "0", HOST_ENV: "127.0.0.1"}
             )
         self.assertIn(PORT_ENV, str(port.exception))
+
+
+NOW = datetime(2026, 11, 25, 18, 0, tzinfo=timezone.utc)
+EXPIRES = "2026-11-26T06:00:00Z"
+ADMIN_ID = "4d5e6f70-8888-4999-8aaa-111122223333"
+ADMIN_TOKEN = "example-admin-token"
+OFFICER_ID = "1a2b3c4d-5555-4666-8777-888899990000"
+OFFICER_TOKEN = "example-officer-token"
+
+
+def _person(user_id: str, token: str, user_type: str, *, disabled_at: str | None = None) -> dict[str, Any]:
+    return {
+        "id": user_id,
+        "name": "Operations Admin" if user_type == "admin" else "Maine Orthopedics",
+        "email": "admin@example.com" if user_type == "admin" else "office-maine@example.com",
+        "user_type": user_type,
+        "patient_id": None,
+        "practice_name": None if user_type == "admin" else "Maine Orthopedics",
+        "timezone": None if user_type == "admin" else "America/New_York",
+        "token_hash": hashlib.sha256(token.encode("utf-8")).hexdigest(),
+        "token_expires_at": EXPIRES,
+        "session_revoked_at": None,
+        "disabled_at": disabled_at,
+    }
+
+
+class _Accounts:
+    def __init__(self, users: list[dict[str, Any]]) -> None:
+        self.users = users
+        self.calls: list[dict[str, Any]] = []
+        self.error: GaiaError | None = None
+
+    def select(self, body: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(body)
+        column = body["filters"][0]
+        if self.error is not None and column["column"] == "token_hash":
+            raise self.error
+        if column["column"] == "token_hash":
+            matched = [user for user in self.users if user.get("token_hash") == column["value"]]
+        elif column["column"] == "id":
+            matched = [user for user in self.users if user.get("id") == column["value"]]
+        else:
+            matched = []
+        return {"rows": matched[:1]}
+
+    def update(self, body: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(body)
+        if self.error is not None:
+            raise self.error
+        return {"count": 1}
+
+
+class AccountStateTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.handler = _Capture()
+        self.log = logging.getLogger("apollo.http")
+        self.log.setLevel(logging.INFO)
+        self.log.addHandler(self.handler)
+
+    def tearDown(self) -> None:
+        self.log.removeHandler(self.handler)
+
+    def _app(self, gaia: _Accounts) -> App:
+        return App(gaia, clock=lambda: NOW)
+
+    def test_disable_revokes_the_session_and_enable_clears_only_disabled_at(self) -> None:
+        target = {"id": USER_ID, "disabled_at": None}
+        gaia = _Accounts([_person(ADMIN_ID, ADMIN_TOKEN, "admin"), target])
+        status, body = _call(
+            self._app(gaia),
+            "POST",
+            f"/v1/accounts/{USER_ID.upper()}/disable",
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual((status, body), (204, None))
+        self.assertEqual(
+            gaia.calls[2],
+            {
+                "table": "users",
+                "filters": [{"column": "id", "op": "eq", "value": USER_ID}],
+                "set": {"disabled_at": "2026-11-25T18:00:00Z", "session_revoked_at": "2026-11-25T18:00:00Z"},
+                "require_count": 1,
+            },
+        )
+        self.assertEqual(self.handler.messages, [f"POST /v1/accounts/{USER_ID.upper()}/disable 204"])
+        self.assertNotIn(ADMIN_TOKEN, self.handler.messages[0])
+        self.assertNotIn(ADMIN_TOKEN, json.dumps(gaia.calls))
+
+        target["disabled_at"] = "2026-11-25T18:00:00Z"
+        again, again_body = _call(self._app(gaia), "POST", f"/v1/accounts/{USER_ID}/disable", token=ADMIN_TOKEN)
+        self.assertEqual((again, again_body), (204, None))
+        self.assertEqual(len(gaia.calls), 5)
+
+        enabled, enabled_body = _call(self._app(gaia), "POST", f"/v1/accounts/{USER_ID}/enable", token=ADMIN_TOKEN)
+        self.assertEqual((enabled, enabled_body), (204, None))
+        self.assertEqual(gaia.calls[-1]["set"], {"disabled_at": None})
+        self.assertNotIn("session_revoked_at", gaia.calls[-1]["set"])
+
+    def test_an_enabled_account_is_not_written_again(self) -> None:
+        gaia = _Accounts([_person(ADMIN_ID, ADMIN_TOKEN, "admin"), {"id": USER_ID, "disabled_at": None}])
+        status, body = _call(self._app(gaia), "POST", f"/v1/accounts/{USER_ID}/enable", token=ADMIN_TOKEN)
+        self.assertEqual((status, body), (204, None))
+        self.assertEqual([call["filters"][0]["column"] for call in gaia.calls], ["token_hash", "id"])
+
+    def test_a_caller_who_is_not_an_admin_does_not_read_the_account(self) -> None:
+        gaia = _Accounts(
+            [
+                _person(OFFICER_ID, OFFICER_TOKEN, "officer"),
+                _person(ADMIN_ID, ADMIN_TOKEN, "admin"),
+                {"id": USER_ID, "disabled_at": None},
+            ]
+        )
+        status, body = _call(self._app(gaia), "POST", f"/v1/accounts/{USER_ID}/disable", token=OFFICER_TOKEN)
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"]["code"], "permission_denied")
+        self.assertEqual(body["error"]["message"], "Only an admin may disable an account.")
+        self.assertEqual([call["filters"][0]["column"] for call in gaia.calls], ["token_hash"])
+
+        missing, missing_body = _call(self._app(gaia), "POST", f"/v1/accounts/{USER_ID}/enable")
+        self.assertEqual(missing, 401)
+        self.assertEqual(missing_body["error"]["code"], "session_invalid")
+
+        unknown, unknown_body = _call(
+            self._app(gaia),
+            "POST",
+            "/v1/accounts/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/disable",
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(unknown, 404)
+        self.assertEqual(unknown_body["error"]["code"], "unknown_user")
+
+        shape, shape_body = _call(self._app(gaia), "POST", "/v1/accounts/not-a-uuid/disable", token=ADMIN_TOKEN)
+        self.assertEqual(shape, 404)
+        self.assertEqual(shape_body["error"]["code"], "not_found")
+
+        posted, posted_body = _call(self._app(gaia), "GET", f"/v1/accounts/{USER_ID}/disable", token=ADMIN_TOKEN)
+        self.assertEqual(posted, 405)
+        self.assertEqual(posted_body["error"]["code"], "method_not_allowed")
+
+    def test_a_disabled_admin_cannot_enable_an_account(self) -> None:
+        admin = _person(ADMIN_ID, ADMIN_TOKEN, "admin", disabled_at="2026-11-25T17:00:00Z")
+        gaia = _Accounts([admin, {"id": USER_ID, "disabled_at": "2026-11-25T17:00:00Z"}])
+        status, body = _call(self._app(gaia), "POST", f"/v1/accounts/{USER_ID}/enable", token=ADMIN_TOKEN)
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"]["code"], "account_disabled")
+        self.assertEqual([call["filters"][0]["column"] for call in gaia.calls], ["token_hash"])
+
+    def test_a_gaia_failure_hides_the_token(self) -> None:
+        gaia = _Accounts([_person(ADMIN_ID, ADMIN_TOKEN, "admin")])
+        gaia.error = GaiaError(0, "unavailable", "Gaia is not reachable.")
+        status, body = _call(self._app(gaia), "POST", f"/v1/accounts/{USER_ID}/disable", token=ADMIN_TOKEN)
+        self.assertEqual(status, 500)
+        self.assertEqual(body["error"]["code"], "internal_error")
+        self.assertNotIn(ADMIN_TOKEN, json.dumps(body))
+        self.assertNotIn("reachable", json.dumps(body))

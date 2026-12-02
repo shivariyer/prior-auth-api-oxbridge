@@ -6,10 +6,11 @@ the expiry twelve hours out, and a cleared ``session_revoked_at``. The
 plaintext token is returned once and is not logged.
 
 Resolve hashes the bearer token and asks Gaia for that hash. A session is
-usable when the hash matches, ``session_revoked_at`` is null, and now is
-before ``token_expires_at``. Permissions and the patient list are read on
-that call. Logout sets ``session_revoked_at`` and leaves the hash in place
-until the next login. A missing, revoked, or expired token is the same refusal.
+usable when the hash matches, ``session_revoked_at`` is null, now is
+before ``token_expires_at``, and ``disabled_at`` is null. Permissions and the
+patient list are read on that call. Logout sets ``session_revoked_at`` and
+leaves the hash in place until the next login. A missing, revoked, or expired
+token is the same refusal. A disabled account is refused while the row stays.
 
 GetPermissions returns that same account body for the caller, or for another
 account when the caller holds ``manage_permissions``.
@@ -46,7 +47,7 @@ def login(gaia: GaiaClient, body: object, *, now: datetime, token: str) -> tuple
         found = gaia.select(
             {
                 "table": "users",
-                "columns": ["id", "user_type"],
+                "columns": ["id", "user_type", "disabled_at"],
                 "filters": [{"column": "email", "op": "eq", "value": email}],
                 "limit": 1,
             }
@@ -62,6 +63,9 @@ def login(gaia: GaiaClient, body: object, *, now: datetime, token: str) -> tuple
     if account is None:
         return failure(500, "internal_error", "The request could not be completed.")
     user_id, user_type = account
+    disabled = _disabled(rows[0])
+    if disabled is not None:
+        return disabled
     permissions = _permissions(gaia, user_type)
     if isinstance(permissions, tuple):
         return permissions
@@ -131,7 +135,7 @@ def logout(gaia: GaiaClient, authorization: str | None, *, now: datetime) -> tup
         found = gaia.select(
             {
                 "table": "users",
-                "columns": ["id", "token_expires_at", "session_revoked_at"],
+                "columns": ["id", "token_expires_at", "session_revoked_at", "disabled_at"],
                 "filters": [{"column": "token_hash", "op": "eq", "value": token_hash(token)}],
                 "limit": 1,
             }
@@ -141,7 +145,12 @@ def logout(gaia: GaiaClient, authorization: str | None, *, now: datetime) -> tup
     rows = _rows(found)
     if rows is None:
         return failure(500, "internal_error", "The request could not be completed.")
-    if len(rows) != 1 or not _open_session(rows[0], now):
+    if len(rows) != 1:
+        return _invalid()
+    disabled = _disabled(rows[0])
+    if disabled is not None:
+        return disabled
+    if not _open_session(rows[0], now):
         return _invalid()
     user_id = rows[0].get("id")
     if not isinstance(user_id, str):
@@ -200,6 +209,7 @@ def _session_user(
                     "timezone",
                     "token_expires_at",
                     "session_revoked_at",
+                    "disabled_at",
                 ],
                 "filters": [{"column": "token_hash", "op": "eq", "value": token_hash(token)}],
                 "limit": 1,
@@ -252,8 +262,13 @@ def _current(rows: list[dict[str, Any]], now: datetime) -> dict[str, Any] | tupl
     if len(rows) != 1:
         return failure(500, "internal_error", "The request could not be completed.")
     identity = _identity(rows[0])
-    if isinstance(identity, tuple) or not _open_session(rows[0], now):
-        return identity if isinstance(identity, tuple) else None
+    if isinstance(identity, tuple):
+        return identity
+    disabled = _disabled(rows[0])
+    if disabled is not None:
+        return disabled
+    if not _open_session(rows[0], now):
+        return None
     return identity
 
 
@@ -282,6 +297,15 @@ def _identity(row: dict[str, Any]) -> dict[str, Any] | tuple[int, dict[str, Any]
         "practice_name": practice_name,
         "timezone": timezone_name,
     }
+
+
+def _disabled(row: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+    value = row.get("disabled_at")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return failure(500, "internal_error", "The request could not be completed.")
+    return failure(403, "account_disabled", "This account is disabled.")
 
 
 def _open_session(row: dict[str, Any], now: datetime) -> bool:

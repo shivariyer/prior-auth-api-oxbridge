@@ -7,6 +7,8 @@
     python -m apollo.cli session --token "$APOLLO_SESSION"
     python -m apollo.cli logout --token "$APOLLO_SESSION"
     python -m apollo.cli permissions "$USER_ID" --token "$APOLLO_SESSION"
+    python -m apollo.cli disable "$USER_ID" --token "$APOLLO_SESSION"
+    python -m apollo.cli enable "$USER_ID" --token "$APOLLO_SESSION"
 """
 
 from __future__ import annotations
@@ -70,6 +72,12 @@ def _run(args: argparse.Namespace, opener: Opener, out: TextIO) -> None:
     if args.command == "permissions":
         _emit(client.get_permissions(_session_token(args), args.user_id), out)
         return
+    if args.command == "disable":
+        client.disable_account(_session_token(args), args.user_id)
+        return
+    if args.command == "enable":
+        client.enable_account(_session_token(args), args.user_id)
+        return
     raise UsageError(f"unknown command {args.command}")
 
 
@@ -93,6 +101,12 @@ def _parser() -> argparse.ArgumentParser:
     permissions = commands.add_parser("permissions", help="Read one account.")
     permissions.add_argument("user_id")
     permissions.add_argument("--token", help="Defaults to APOLLO_SESSION.")
+    disable = commands.add_parser("disable", help="Disable an account.")
+    disable.add_argument("user_id")
+    disable.add_argument("--token", help="Defaults to APOLLO_SESSION.")
+    enable = commands.add_parser("enable", help="Enable an account.")
+    enable.add_argument("user_id")
+    enable.add_argument("--token", help="Defaults to APOLLO_SESSION.")
     return parser
 
 

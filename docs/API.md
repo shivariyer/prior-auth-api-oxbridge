@@ -721,7 +721,7 @@ Content-Type: application/json
 
 `GET /v1/sessions/current`
 
-Internal. Propylon and Milo call it with the end-user bearer token.
+Internal. Propylon and Milo call it with the end-user bearer token. A disabled account is `403` `account_disabled`, including when Disable has also revoked the session.
 
 Arguments:
 
@@ -730,8 +730,8 @@ Arguments:
 Returns:
 
 - **200** — the [GetPermissions](#getpermissions) body: `user_id`, `name`, `email`, `user_type`, `permissions`, `patient_id`, `practice_name`, `timezone`, `patient_ids`.
-- **401** `session_invalid` — `error.code`, `error.message`. The token is unknown, revoked, or past `token_expires_at`.
-- **403** `account_disabled` — `error.code`, `error.message`. The account is disabled.
+- **401** `session_invalid` — `error.code`, `error.message`. The token is unknown or past `token_expires_at`, or it is revoked and the account can log in.
+- **403** `account_disabled` — `error.code`, `error.message`. The account is disabled. Disable's revocation uses this code until the account is enabled.
 
 Example call:
 

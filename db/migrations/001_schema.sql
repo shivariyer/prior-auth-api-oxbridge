@@ -845,6 +845,9 @@ CREATE TABLE app.users (
   token_hash text,
   token_expires_at timestamptz,
   session_revoked_at timestamptz,
+  -- Disable sets this and revokes the session. Enable clears it and leaves
+  -- that revoked session in place. Null while the account may log in.
+  disabled_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT users_email_unique UNIQUE (email),
   -- citext would already treat Ada@ and ada@ as the same address. This also

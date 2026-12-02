@@ -35,7 +35,7 @@ class ApolloError(Exception):
 
 
 class ApolloClient:
-    """Health, CreateAccount, Login, Resolve session, Logout, and GetPermissions."""
+    """Health, accounts, sessions, and GetPermissions."""
 
     def __init__(self, base_url: str, opener: Opener = urllib.request.urlopen) -> None:
         self.base_url = base_url.rstrip("/")
@@ -60,6 +60,16 @@ class ApolloClient:
     def logout(self, token: str) -> None:
         """Revoke a bearer token. A successful call has an empty body."""
         self._request("DELETE", "/v1/sessions/current", None, token=token, empty=True)
+
+    def disable_account(self, token: str, user_id: str) -> None:
+        """Disable an account. A successful call has an empty body."""
+        path = "/v1/accounts/" + urllib.parse.quote(user_id, safe="") + "/disable"
+        self._request("POST", path, None, token=token, empty=True)
+
+    def enable_account(self, token: str, user_id: str) -> None:
+        """Enable an account. A successful call has an empty body."""
+        path = "/v1/accounts/" + urllib.parse.quote(user_id, safe="") + "/enable"
+        self._request("POST", path, None, token=token, empty=True)
 
     def get_permissions(self, token: str, user_id: str) -> dict[str, Any]:
         """Read one account. The token is sent once and is not in the response."""

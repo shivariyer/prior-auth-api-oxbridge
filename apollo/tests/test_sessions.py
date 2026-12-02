@@ -115,7 +115,7 @@ class LoginTest(unittest.TestCase):
                     "select",
                     {
                         "table": "users",
-                        "columns": ["id", "user_type"],
+                        "columns": ["id", "user_type", "disabled_at"],
                         "filters": [{"column": "email", "op": "eq", "value": STORED}],
                         "limit": 1,
                     },
@@ -163,6 +163,15 @@ class LoginTest(unittest.TestCase):
         self.assertNotIn(STORED, json.dumps(body))
         self.assertEqual([call[0] for call in gaia.calls], ["select"])
         self.assertNotIn(STORED, "\n".join(self.messages))
+
+    def test_a_disabled_account_does_not_replace_the_session(self) -> None:
+        gaia = _Gaia([{"id": USER_ID, "user_type": None, "disabled_at": "2026-11-25T17:00:00Z"}])
+        status, body = _call(self._app(gaia), "POST", "/v1/sessions", {"email": STORED})
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"]["code"], "account_disabled")
+        self.assertEqual(body["error"]["message"], "This account is disabled.")
+        self.assertEqual([call[0] for call in gaia.calls], ["select"])
+        self.assertNotIn(TOKEN, json.dumps(body))
 
     def test_a_bad_email_is_refused_before_gaia(self) -> None:
         gaia = _Gaia([])
@@ -407,6 +416,20 @@ class LogoutTest(unittest.TestCase):
         missing, missing_body = _call(self._app(_Directory(None, [], [])), "DELETE", "/v1/sessions/current")
         self.assertEqual(missing, 401)
         self.assertEqual(missing_body["error"]["code"], "session_invalid")
+
+        disabled_user = _officer()
+        disabled_user["disabled_at"] = "2026-11-25T17:00:00Z"
+        disabled_user["session_revoked_at"] = "2026-11-25T17:00:00Z"
+        disabled = _Directory(disabled_user, [], [])
+        refused, refused_body = _call(
+            self._app(disabled),
+            "DELETE",
+            "/v1/sessions/current",
+            authorization=f"Bearer {OFFICER_TOKEN}",
+        )
+        self.assertEqual(refused, 403)
+        self.assertEqual(refused_body["error"]["code"], "account_disabled")
+        self.assertEqual(len(disabled.calls), 1)
 
     def test_the_empty_response_has_no_json_type(self) -> None:
         gaia = _Directory(_officer(), [], [])

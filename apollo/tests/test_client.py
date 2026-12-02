@@ -114,6 +114,33 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(seen[0].get_header("Authorization"), "Bearer example-session-token")
         self.assertIsNone(seen[0].data)
 
+    def test_disable_and_enable_post_with_the_bearer_token_and_an_empty_body(self) -> None:
+        seen: list[Any] = []
+
+        class _Empty:
+            def read(self) -> bytes:
+                return b""
+
+            def __enter__(self) -> _Empty:
+                return self
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+        def opener(request: Any, timeout: int = 30) -> _Empty:
+            seen.append(request)
+            return _Empty()
+
+        user_id = "5e6f7081-9999-4aaa-8bbb-222233334444"
+        client = ApolloClient("http://apollo:8081", opener)
+        self.assertIsNone(client.disable_account("example-admin-token", user_id))
+        self.assertIsNone(client.enable_account("example-admin-token", user_id))
+        self.assertEqual(seen[0].full_url, f"http://apollo:8081/v1/accounts/{user_id}/disable")
+        self.assertEqual(seen[1].full_url, f"http://apollo:8081/v1/accounts/{user_id}/enable")
+        self.assertEqual([request.get_method() for request in seen], ["POST", "POST"])
+        self.assertEqual(seen[0].get_header("Authorization"), "Bearer example-admin-token")
+        self.assertIsNone(seen[0].data)
+
     def test_a_refusal_keeps_the_status_and_code(self) -> None:
         def opener(request: Any, timeout: int = 30) -> _Response:
             raise urllib.error.HTTPError(

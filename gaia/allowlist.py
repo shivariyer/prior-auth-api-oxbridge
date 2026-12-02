@@ -44,6 +44,8 @@ MILO = "milo"
 
 # Columns on users that hold the session. Milo's SELECT grant does not include them.
 _SESSION_COLUMNS = frozenset({"token_hash", "token_expires_at", "session_revoked_at"})
+# Apollo enforces disablement. Milo learns it from Apollo's refusal, not this column.
+_HIDDEN_FROM_MILO = _SESSION_COLUMNS | frozenset({"disabled_at"})
 
 _TABLES: dict[str, tuple[Column, ...]] = {
     "permissions": (
@@ -70,6 +72,7 @@ _TABLES: dict[str, tuple[Column, ...]] = {
         Column("token_hash", ColumnType.TEXT),
         Column("token_expires_at", ColumnType.TIMESTAMPTZ),
         Column("session_revoked_at", ColumnType.TIMESTAMPTZ),
+        Column("disabled_at", ColumnType.TIMESTAMPTZ),
         Column("created_at", ColumnType.TIMESTAMPTZ),
     ),
     "patients": (
@@ -123,7 +126,7 @@ _GRANTS: dict[tuple[str, str], tuple[frozenset[str], frozenset[str]]] = {
     (APOLLO, "patient_health_coverage"): (_ALL["patient_health_coverage"], frozenset()),
     (MILO, "patient_health_coverage"): (_ALL["patient_health_coverage"], frozenset()),
     (MILO, "patients"): (_ALL["patients"], frozenset()),
-    (MILO, "users"): (_without(_TABLES["users"], _SESSION_COLUMNS), frozenset()),
+    (MILO, "users"): (_without(_TABLES["users"], _HIDDEN_FROM_MILO), frozenset()),
     (MILO, "requests"): (_ALL["requests"], _ALL["requests"]),
     (MILO, "request_workflows"): (_ALL["request_workflows"], _ALL["request_workflows"]),
 }
