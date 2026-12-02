@@ -6,6 +6,7 @@
     python -m apollo.cli login ada@example.com
     python -m apollo.cli session --token "$APOLLO_SESSION"
     python -m apollo.cli logout --token "$APOLLO_SESSION"
+    python -m apollo.cli permissions "$USER_ID" --token "$APOLLO_SESSION"
 """
 
 from __future__ import annotations
@@ -66,6 +67,9 @@ def _run(args: argparse.Namespace, opener: Opener, out: TextIO) -> None:
     if args.command == "logout":
         client.logout(_session_token(args))
         return
+    if args.command == "permissions":
+        _emit(client.get_permissions(_session_token(args), args.user_id), out)
+        return
     raise UsageError(f"unknown command {args.command}")
 
 
@@ -86,6 +90,9 @@ def _parser() -> argparse.ArgumentParser:
     current.add_argument("--token", help="Defaults to APOLLO_SESSION.")
     sign_out = commands.add_parser("logout", help="Revoke a bearer token.")
     sign_out.add_argument("--token", help="Defaults to APOLLO_SESSION.")
+    permissions = commands.add_parser("permissions", help="Read one account.")
+    permissions.add_argument("user_id")
+    permissions.add_argument("--token", help="Defaults to APOLLO_SESSION.")
     return parser
 
 

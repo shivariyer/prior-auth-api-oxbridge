@@ -3,8 +3,9 @@
 ``GET /healthz`` only checks that the process is up. It does not call Gaia.
 ``POST /v1/accounts`` creates an account and ``POST /v1/sessions`` logs in.
 ``GET /v1/sessions/current`` resolves the end-user bearer token, and
-``DELETE`` revokes it. Logs record the method, path, status, and error code.
-They do not record emails, tokens, or request bodies.
+``DELETE`` revokes it. ``GET /v1/users/{user_id}/permissions`` reads one
+account. Logs record the method, path, status, and error code. They do not
+record emails, tokens, or request bodies.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,7 +25,7 @@ from gaia.allowlist import APOLLO
 from gaia.client import GaiaClient, client_from_environ
 
 from apollo.accounts import create_account, failure
-from apollo.sessions import login, logout, new_token, resolve_session, utcnow
+from apollo.sessions import get_permissions, login, logout, new_token, resolve_session, utcnow
 
 logger = logging.getLogger("apollo.http")
 
@@ -31,12 +33,16 @@ HOST_ENV = "APOLLO_HOST"
 PORT_ENV = "APOLLO_PORT"
 _MAX_BODY = 1_048_576
 _PATHS = {"/healthz", "/v1/accounts", "/v1/sessions", "/v1/sessions/current"}
+_USER_PERMISSIONS = re.compile(
+    r"^/v1/users/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/permissions$"
+)
 _PHRASES = {
     200: "OK",
     201: "Created",
     204: "No Content",
     400: "Bad Request",
     401: "Unauthorized",
+    403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
     409: "Conflict",
@@ -117,6 +123,16 @@ class App:
             return resolve_session(self.gaia, _header(environ, "AUTHORIZATION"), now=self.clock())
         if method == "DELETE" and path == "/v1/sessions/current":
             return logout(self.gaia, _header(environ, "AUTHORIZATION"), now=self.clock())
+        user_id = _USER_PERMISSIONS.fullmatch(path)
+        if user_id is not None:
+            if method != "GET":
+                return failure(405, "method_not_allowed", "The method is not allowed for this route.")
+            return get_permissions(
+                self.gaia,
+                _header(environ, "AUTHORIZATION"),
+                user_id.group(1).lower(),
+                now=self.clock(),
+            )
         if path in _PATHS:
             return failure(405, "method_not_allowed", "The method is not allowed for this route.")
         return failure(404, "not_found", "The route does not exist.")

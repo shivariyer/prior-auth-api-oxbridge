@@ -156,6 +156,26 @@ class CliTest(unittest.TestCase):
         self.assertEqual(seen["method"], "DELETE")
         self.assertEqual(seen["authorization"], "Bearer example-session-token")
 
+    def test_permissions_sends_the_user_id_and_does_not_print_the_token(self) -> None:
+        seen: dict[str, Any] = {}
+        user_id = "1a2b3c4d-5555-4666-8777-888899990000"
+
+        def opener(request: Any, timeout: int = 30) -> _Response:
+            seen["url"] = request.full_url
+            seen["authorization"] = request.get_header("Authorization")
+            return _Response(200, {"user_id": user_id, "email": "ada@example.com", "permissions": [], "patient_ids": []})
+
+        stdout, code = _run(["permissions", user_id, "--token", "example-session-token"], opener=opener)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)["user_id"], user_id)
+        self.assertNotIn("example-session-token", stdout)
+        self.assertEqual(seen["url"], f"http://127.0.0.1:8081/v1/users/{user_id}/permissions")
+        self.assertEqual(seen["authorization"], "Bearer example-session-token")
+
+        missing, missing_code = _run(["permissions", user_id], opener=opener, stderr=True)
+        self.assertEqual(missing_code, 2)
+        self.assertEqual(missing, "missing APOLLO_SESSION\n")
+
     def test_a_refusal_prints_the_error_body_and_not_the_email(self) -> None:
         def opener(request: Any, timeout: int = 30) -> _Response:
             body = json.dumps(

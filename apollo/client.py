@@ -1,12 +1,13 @@
 """HTTP client for a running Apollo.
 
-CreateAccount and Login are unauthenticated, so this client sends no bearer token.
+CreateAccount and Login send no bearer token. The other calls send the caller's token.
 """
 
 from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from typing import Any
@@ -34,7 +35,7 @@ class ApolloError(Exception):
 
 
 class ApolloClient:
-    """Health, CreateAccount, Login, Resolve session, and Logout."""
+    """Health, CreateAccount, Login, Resolve session, Logout, and GetPermissions."""
 
     def __init__(self, base_url: str, opener: Opener = urllib.request.urlopen) -> None:
         self.base_url = base_url.rstrip("/")
@@ -59,6 +60,11 @@ class ApolloClient:
     def logout(self, token: str) -> None:
         """Revoke a bearer token. A successful call has an empty body."""
         self._request("DELETE", "/v1/sessions/current", None, token=token, empty=True)
+
+    def get_permissions(self, token: str, user_id: str) -> dict[str, Any]:
+        """Read one account. The token is sent once and is not in the response."""
+        path = "/v1/users/" + urllib.parse.quote(user_id, safe="") + "/permissions"
+        return self._request("GET", path, None, token=token)
 
     def _request(
         self,

@@ -99,6 +99,21 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(seen[0].get_header("Authorization"), "Bearer example-session-token")
         self.assertIsNone(seen[0].data)
 
+    def test_get_permissions_sends_the_bearer_token_and_the_user_id(self) -> None:
+        seen: list[Any] = []
+
+        def opener(request: Any, timeout: int = 30) -> _Response:
+            seen.append(request)
+            return _Response(200, {"user_id": "1a2b3c4d-5555-4666-8777-888899990000", "permissions": []})
+
+        user_id = "1a2b3c4d-5555-4666-8777-888899990000"
+        body = ApolloClient("http://apollo:8081", opener).get_permissions("example-session-token", user_id)
+        self.assertEqual(body["user_id"], user_id)
+        self.assertEqual(seen[0].full_url, f"http://apollo:8081/v1/users/{user_id}/permissions")
+        self.assertEqual(seen[0].get_method(), "GET")
+        self.assertEqual(seen[0].get_header("Authorization"), "Bearer example-session-token")
+        self.assertIsNone(seen[0].data)
+
     def test_a_refusal_keeps_the_status_and_code(self) -> None:
         def opener(request: Any, timeout: int = 30) -> _Response:
             raise urllib.error.HTTPError(

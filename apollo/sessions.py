@@ -1,4 +1,4 @@
-"""Log in and resolve a session.
+"""Log in, resolve a session, and read an account.
 
 Login is unauthenticated. A known email, including an account with no user
 type, replaces the previous session. The database stores the SHA-256 hash,
@@ -10,6 +10,9 @@ usable when the hash matches, ``session_revoked_at`` is null, and now is
 before ``token_expires_at``. Permissions and the patient list are read on
 that call. Logout sets ``session_revoked_at`` and leaves the hash in place
 until the next login. A missing, revoked, or expired token is the same refusal.
+
+GetPermissions returns that same account body for the caller, or for another
+account when the caller holds ``manage_permissions``.
 """
 
 from __future__ import annotations
@@ -89,47 +92,34 @@ def login(gaia: GaiaClient, body: object, *, now: datetime, token: str) -> tuple
 
 def resolve_session(gaia: GaiaClient, authorization: str | None, *, now: datetime) -> tuple[int, dict[str, Any]]:
     """Return who this bearer token is, or 401 when the session cannot be used."""
-    token = _bearer(authorization)
-    if token is None:
-        return _invalid()
-    try:
-        found = gaia.select(
-            {
-                "table": "users",
-                "columns": [
-                    "id",
-                    "name",
-                    "email",
-                    "user_type",
-                    "patient_id",
-                    "practice_name",
-                    "timezone",
-                    "token_expires_at",
-                    "session_revoked_at",
-                ],
-                "filters": [{"column": "token_hash", "op": "eq", "value": token_hash(token)}],
-                "limit": 1,
-            }
-        )
-    except GaiaError:
-        return failure(500, "internal_error", "The request could not be completed.")
-    rows = _rows(found)
-    if rows is None:
-        return failure(500, "internal_error", "The request could not be completed.")
-    if not rows:
-        return _invalid()
-    account = _current(rows, now)
-    if account is None:
-        return _invalid()
-    if isinstance(account, tuple) and isinstance(account[0], int):
+    account = _session_user(gaia, authorization, now)
+    if isinstance(account, tuple):
         return account
-    permissions = _permissions(gaia, account["user_type"])
-    if isinstance(permissions, tuple):
-        return permissions
-    patient_ids = _patient_ids(gaia, account["user_id"])
-    if isinstance(patient_ids, tuple):
-        return patient_ids
-    return 200, {**account, "permissions": permissions, "patient_ids": patient_ids}
+    return _profile(gaia, account)
+
+
+def get_permissions(
+    gaia: GaiaClient,
+    authorization: str | None,
+    user_id: str,
+    *,
+    now: datetime,
+) -> tuple[int, dict[str, Any]]:
+    """Read one account. The caller must be that account or hold ``manage_permissions``."""
+    caller = _session_user(gaia, authorization, now)
+    if isinstance(caller, tuple):
+        return caller
+    if caller["user_id"].lower() == user_id.lower():
+        return _profile(gaia, caller)
+    target = _user_by_id(gaia, user_id)
+    if isinstance(target, tuple):
+        return target
+    codes = _permissions(gaia, caller["user_type"])
+    if isinstance(codes, tuple):
+        return codes
+    if "manage_permissions" not in codes:
+        return failure(403, "permission_denied", "You cannot view this account.")
+    return _profile(gaia, target)
 
 
 def logout(gaia: GaiaClient, authorization: str | None, *, now: datetime) -> tuple[int, dict[str, Any] | None]:
@@ -188,10 +178,86 @@ def _invalid() -> tuple[int, dict[str, Any]]:
     return failure(401, "session_invalid", "This session is not valid.")
 
 
+def _session_user(
+    gaia: GaiaClient,
+    authorization: str | None,
+    now: datetime,
+) -> dict[str, Any] | tuple[int, dict[str, Any]]:
+    token = _bearer(authorization)
+    if token is None:
+        return _invalid()
+    try:
+        found = gaia.select(
+            {
+                "table": "users",
+                "columns": [
+                    "id",
+                    "name",
+                    "email",
+                    "user_type",
+                    "patient_id",
+                    "practice_name",
+                    "timezone",
+                    "token_expires_at",
+                    "session_revoked_at",
+                ],
+                "filters": [{"column": "token_hash", "op": "eq", "value": token_hash(token)}],
+                "limit": 1,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    rows = _rows(found)
+    if rows is None:
+        return failure(500, "internal_error", "The request could not be completed.")
+    if not rows:
+        return _invalid()
+    account = _current(rows, now)
+    if account is None:
+        return _invalid()
+    return account
+
+
+def _profile(gaia: GaiaClient, account: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    permissions = _permissions(gaia, account["user_type"])
+    if isinstance(permissions, tuple):
+        return permissions
+    patient_ids = _patient_ids(gaia, account["user_id"])
+    if isinstance(patient_ids, tuple):
+        return patient_ids
+    return 200, {**account, "permissions": permissions, "patient_ids": patient_ids}
+
+
+def _user_by_id(gaia: GaiaClient, user_id: str) -> dict[str, Any] | tuple[int, dict[str, Any]]:
+    try:
+        found = gaia.select(
+            {
+                "table": "users",
+                "columns": ["id", "name", "email", "user_type", "patient_id", "practice_name", "timezone"],
+                "filters": [{"column": "id", "op": "eq", "value": user_id}],
+                "limit": 1,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    rows = _rows(found)
+    if rows is None or len(rows) > 1:
+        return failure(500, "internal_error", "The request could not be completed.")
+    if not rows:
+        return failure(404, "unknown_user", "This account does not exist.")
+    return _identity(rows[0])
+
+
 def _current(rows: list[dict[str, Any]], now: datetime) -> dict[str, Any] | tuple[int, dict[str, Any]] | None:
     if len(rows) != 1:
         return failure(500, "internal_error", "The request could not be completed.")
-    row = rows[0]
+    identity = _identity(rows[0])
+    if isinstance(identity, tuple) or not _open_session(rows[0], now):
+        return identity if isinstance(identity, tuple) else None
+    return identity
+
+
+def _identity(row: dict[str, Any]) -> dict[str, Any] | tuple[int, dict[str, Any]]:
     user_id = row.get("id")
     email = row.get("email")
     user_type = row.get("user_type")
@@ -207,8 +273,6 @@ def _current(rows: list[dict[str, Any]], now: datetime) -> dict[str, Any] | tupl
         return failure(500, "internal_error", "The request could not be completed.")
     if not _optional_text(practice_name) or not _optional_text(timezone_name):
         return failure(500, "internal_error", "The request could not be completed.")
-    if not _open_session(row, now):
-        return None
     return {
         "user_id": user_id,
         "name": name,
