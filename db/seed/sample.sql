@@ -12,30 +12,33 @@ INSERT INTO app.permissions (user_type, permissions) VALUES
   ('reviewer', ARRAY['view_queue', 'pick_up_request', 'decide_request', 'view_assigned', 'view_clinical_note', 'view_denial_reason']),
   ('admin', ARRAY['reassign_request', 'view_all', 'view_clinical_note', 'view_denial_reason', 'view_audit', 'manage_permissions']);
 
+INSERT INTO app.users (id, name, email, user_type, practice_name, timezone) VALUES
+  ('4d5e6f70-8888-4999-8aaa-111122223333', 'Operations Admin', 'admin@example.com', 'admin', NULL, NULL),
+  ('6b9f1c2a-1111-4222-8333-444455556666', 'Alex Rivera', 'member@example.com', 'member', NULL, NULL),
+  ('7c0e2d3b-2222-4333-8444-555566667777', 'Blake Chen', 'blake@example.com', 'member', NULL, NULL),
+  ('8d1f3e4c-3333-4444-8555-666677778888', 'Casey Nguyen', 'casey@example.com', 'member', NULL, NULL),
+  ('9e2a4f5d-4444-4555-8666-777788889999', 'Dana Ortiz', 'dana@example.com', 'member', NULL, NULL),
+  ('1a2b3c4d-5555-4666-8777-888899990000', 'Maine Orthopedics', 'office-maine@example.com', 'officer', 'Maine Orthopedics', 'America/New_York'),
+  ('8d7c6b5a-4444-4555-8666-777788889999', 'Hawaii Clinic', 'office-hawaii@example.com', 'officer', 'Hawaii Clinic', 'Pacific/Honolulu'),
+  ('2b3c4d5e-6666-4777-8888-999900001111', 'Nurse Reviewer', 'reviewer-nurse@example.com', 'reviewer', NULL, NULL),
+  ('3c4d5e6f-7777-4888-8999-000011112222', 'Physician Reviewer', 'reviewer-physician@example.com', 'reviewer', NULL, NULL);
+
 INSERT INTO app.patient_health_coverage (
-  patient_id, patient_name, health_plan_name, health_plan_id, coverage_start, coverage_end
+  patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end
 ) VALUES
-  ('6b9f1c2a-1111-4222-8333-444455556666', 'Alex Rivera', 'Oxbridge PPO', 'OXB-1001', '2020-01-01', NULL),
-  ('7c0e2d3b-2222-4333-8444-555566667777', 'Blake Chen', 'Oxbridge PPO', 'OXB-1002', '2020-01-01', NULL),
-  ('8d1f3e4c-3333-4444-8555-666677778888', 'Casey Nguyen', 'Oxbridge PPO', 'OXB-1003', '2020-01-01', '2024-12-31'),
-  ('9e2a4f5d-4444-4555-8666-777788889999', 'Dana Ortiz', 'Oxbridge PPO', 'OXB-1004', '2020-01-01', NULL);
+  ('6b9f1c2a-1111-4222-8333-444455556666', 'Oxbridge PPO', 'OXB-1001', '2020-01-01', NULL),
+  ('7c0e2d3b-2222-4333-8444-555566667777', 'Oxbridge PPO', 'OXB-1002', '2020-01-01', NULL),
+  ('8d1f3e4c-3333-4444-8555-666677778888', 'Oxbridge PPO', 'OXB-1003', '2020-01-01', '2024-12-31'),
+  ('9e2a4f5d-4444-4555-8666-777788889999', 'Oxbridge PPO', 'OXB-1004', '2020-01-01', NULL);
 
-INSERT INTO app.users (id, name, email, user_type, patient_id, practice_name, timezone) VALUES
-  ('4d5e6f70-8888-4999-8aaa-111122223333', 'Operations Admin', 'admin@example.com', 'admin', NULL, NULL, NULL),
-  ('55555555-5555-4555-8555-555555555555', NULL, 'member@example.com', 'member', '6b9f1c2a-1111-4222-8333-444455556666', NULL, NULL),
-  ('1a2b3c4d-5555-4666-8777-888899990000', 'Maine Orthopedics', 'office-maine@example.com', 'officer', NULL, 'Maine Orthopedics', 'America/New_York'),
-  ('8d7c6b5a-4444-4555-8666-777788889999', 'Hawaii Clinic', 'office-hawaii@example.com', 'officer', NULL, 'Hawaii Clinic', 'Pacific/Honolulu'),
-  ('2b3c4d5e-6666-4777-8888-999900001111', 'Nurse Reviewer', 'reviewer-nurse@example.com', 'reviewer', NULL, NULL, NULL),
-  ('3c4d5e6f-7777-4888-8999-000011112222', 'Physician Reviewer', 'reviewer-physician@example.com', 'reviewer', NULL, NULL, NULL);
-
-INSERT INTO app.patients (doctor_id, doctor_name, patient_ids) VALUES
-  ('1a2b3c4d-5555-4666-8777-888899990000', 'Maine Orthopedics', ARRAY['6b9f1c2a-1111-4222-8333-444455556666', '7c0e2d3b-2222-4333-8444-555566667777']::uuid[]),
-  ('8d7c6b5a-4444-4555-8666-777788889999', 'Hawaii Clinic', ARRAY['8d1f3e4c-3333-4444-8555-666677778888']::uuid[]),
-  ('2b3c4d5e-6666-4777-8888-999900001111', 'Nurse Reviewer', ARRAY[]::uuid[]),
-  ('3c4d5e6f-7777-4888-8999-000011112222', 'Physician Reviewer', ARRAY['7c0e2d3b-2222-4333-8444-555566667777']::uuid[]);
+INSERT INTO app.patients (doctor_id, patient_ids) VALUES
+  ('1a2b3c4d-5555-4666-8777-888899990000', ARRAY['6b9f1c2a-1111-4222-8333-444455556666', '7c0e2d3b-2222-4333-8444-555566667777']::uuid[]),
+  ('8d7c6b5a-4444-4555-8666-777788889999', ARRAY['8d1f3e4c-3333-4444-8555-666677778888']::uuid[]),
+  ('2b3c4d5e-6666-4777-8888-999900001111', ARRAY[]::uuid[]),
+  ('3c4d5e6f-7777-4888-8999-000011112222', ARRAY['7c0e2d3b-2222-4333-8444-555566667777']::uuid[]);
 
 COMMIT;
 
-SELECT patient_id AS patient_d
-FROM app.patient_health_coverage
-WHERE patient_name = 'Dana Ortiz';
+SELECT id AS patient_d
+FROM app.users
+WHERE email = 'dana@example.com';

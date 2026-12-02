@@ -33,13 +33,12 @@ class AllowlistTest(unittest.TestCase):
         )
         self.assertEqual(
             names(APOLLO, "patients", write=True),
-            ("doctor_id", "doctor_name", "patient_ids"),
+            ("doctor_id", "patient_ids"),
         )
         self.assertEqual(
             names(APOLLO, "patient_health_coverage"),
             (
                 "patient_id",
-                "patient_name",
                 "health_plan_name",
                 "health_plan_id",
                 "coverage_start",
@@ -63,7 +62,6 @@ class AllowlistTest(unittest.TestCase):
                 "name",
                 "email",
                 "user_type",
-                "patient_id",
                 "practice_name",
                 "timezone",
                 "created_at",
@@ -73,7 +71,7 @@ class AllowlistTest(unittest.TestCase):
             with self.assertRaises(AllowlistError):
                 columns(MILO, "users", [secret])
         self.assertEqual(names(MILO, "patients")[0], "doctor_id")
-        self.assertIn("patient_name", names(MILO, "patient_health_coverage"))
+        self.assertIn("health_plan_name", names(MILO, "patient_health_coverage"))
         with self.assertRaises(AllowlistError):
             write_columns(MILO, "patients")
         with self.assertRaises(AllowlistError):
@@ -93,11 +91,11 @@ class AllowlistTest(unittest.TestCase):
             read_columns(MILO, "permissions")
         self.assertEqual(
             tables(MILO),
-            ("patient_health_coverage", "users", "patients", "requests", "request_workflows"),
+            ("users", "patient_health_coverage", "patients", "requests", "request_workflows"),
         )
         self.assertEqual(
             tables(APOLLO),
-            ("permissions", "patient_health_coverage", "users", "patients"),
+            ("permissions", "users", "patient_health_coverage", "patients"),
         )
 
     def test_column_types_and_primary_keys(self) -> None:

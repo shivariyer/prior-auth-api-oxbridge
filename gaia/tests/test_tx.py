@@ -34,21 +34,23 @@ INSERT INTO app.permissions (user_type, permissions) VALUES
   ('reviewer', ARRAY['view_queue', 'pick_up_request', 'decide_request', 'view_assigned', 'view_clinical_note', 'view_denial_reason']),
   ('admin', ARRAY['reassign_request', 'view_all', 'view_clinical_note', 'view_denial_reason', 'view_audit', 'manage_permissions']);
 
-INSERT INTO app.patient_health_coverage (
-  patient_id, patient_name, health_plan_name, health_plan_id, coverage_start
-) VALUES
-  ('6b9f1c2a-1111-4222-8333-444455556666', 'Alex Rivera', 'Oxbridge PPO', 'OXB-1001', '2020-01-01'),
-  ('7c0e2d3b-2222-4333-8444-555566667777', 'Blake Chen', 'Oxbridge PPO', 'OXB-1002', '2020-01-01');
-
 INSERT INTO app.users (id, name, email, user_type, practice_name, timezone) VALUES
+  ('6b9f1c2a-1111-4222-8333-444455556666', 'Alex Rivera', 'member@example.com', 'member', NULL, NULL),
+  ('7c0e2d3b-2222-4333-8444-555566667777', 'Blake Chen', 'blake@example.com', 'member', NULL, NULL),
   ('1a2b3c4d-5555-4666-8777-888899990000', 'Maine Orthopedics', 'office-maine@example.com', 'officer', 'Maine Orthopedics', 'America/New_York'),
   ('8d7c6b5a-4444-4555-8666-777788889999', 'Hawaii Clinic', 'office-hawaii@example.com', 'officer', 'Hawaii Clinic', 'Pacific/Honolulu'),
   ('2b3c4d5e-6666-4777-8888-999900001111', 'Nurse Reviewer', 'reviewer-nurse@example.com', 'reviewer', NULL, NULL);
 
-INSERT INTO app.patients (doctor_id, doctor_name, patient_ids) VALUES
-  ('1a2b3c4d-5555-4666-8777-888899990000', 'Maine Orthopedics', ARRAY['6b9f1c2a-1111-4222-8333-444455556666']::uuid[]),
-  ('8d7c6b5a-4444-4555-8666-777788889999', 'Hawaii Clinic', ARRAY[]::uuid[]),
-  ('2b3c4d5e-6666-4777-8888-999900001111', 'Nurse Reviewer', ARRAY[]::uuid[]);
+INSERT INTO app.patient_health_coverage (
+  patient_id, health_plan_name, health_plan_id, coverage_start
+) VALUES
+  ('6b9f1c2a-1111-4222-8333-444455556666', 'Oxbridge PPO', 'OXB-1001', '2020-01-01'),
+  ('7c0e2d3b-2222-4333-8444-555566667777', 'Oxbridge PPO', 'OXB-1002', '2020-01-01');
+
+INSERT INTO app.patients (doctor_id, patient_ids) VALUES
+  ('1a2b3c4d-5555-4666-8777-888899990000', ARRAY['6b9f1c2a-1111-4222-8333-444455556666']::uuid[]),
+  ('8d7c6b5a-4444-4555-8666-777788889999', ARRAY[]::uuid[]),
+  ('2b3c4d5e-6666-4777-8888-999900001111', ARRAY[]::uuid[]);
 """
 
 
@@ -244,8 +246,6 @@ def _request(request_id: str, idempotency_key: str | None, note: str | None = No
         "id": request_id,
         "patient_id": PATIENT,
         "requester_id": OFFICER,
-        "practice_name": "Maine Orthopedics",
-        "timezone": "America/New_York",
         "procedures": [
             {"line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": None}
         ],

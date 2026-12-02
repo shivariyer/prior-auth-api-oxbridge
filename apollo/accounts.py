@@ -1,14 +1,15 @@
 """Create, delete, disable, and enable an account.
 
 Create is unauthenticated. The stored user has no type and no links: name,
-user type, patient, practice, and timezone are null. The session columns are
-left unset. Email is trimmed and lowercased before the insert. The database
-only requires that stored text to be non-empty, so an address with no ``@``
-or no dotted domain is refused here.
+user type, practice, and timezone are null. The session columns are left
+unset. Email is trimmed and lowercased before the insert. The database only
+requires that stored text to be non-empty, so an address with no ``@`` or no
+dotted domain is refused here.
 
 Delete, disable, and enable require an admin session. Delete removes an empty
-patient list in the same transaction as the account. A non-empty list, or an
-account named by a request or a workflow row, stays. Disable sets
+patient list in the same transaction as the account. A non-empty list, an
+account named by a request or a workflow row, or a member who still has a
+coverage row, stays. Disable sets
 ``disabled_at`` and revokes the current session. The row stays. Enable clears
 ``disabled_at`` and leaves that revoked session in place.
 """
@@ -23,10 +24,14 @@ from gaia.client import GaiaClient, GaiaError
 
 _EMAIL = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 _EMAIL_UNIQUE = "users_email_unique"
-_IN_USE = "This account is named by a request or a workflow row, or its patient list is not empty."
+_IN_USE = (
+    "This account is named by a request or a workflow row, its patient list is not empty, "
+    "or the member still has a coverage row."
+)
 _IN_USE_CONSTRAINTS = frozenset(
     {
         "patients_doctor_id_fkey",
+        "patient_health_coverage_patient_id_fkey",
         "requests_requester_id_fkey",
         "requests_last_reviewed_by_fkey",
         "request_workflows_assigned_to_fkey",
@@ -48,7 +53,6 @@ def create_account(gaia: GaiaClient, body: object) -> tuple[int, dict[str, Any]]
                         "email": email,
                         "name": None,
                         "user_type": None,
-                        "patient_id": None,
                         "practice_name": None,
                         "timezone": None,
                     }

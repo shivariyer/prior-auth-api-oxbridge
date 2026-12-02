@@ -42,7 +42,6 @@ def _row(**extra: Any) -> dict[str, Any]:
         "email": STORED,
         "name": None,
         "user_type": None,
-        "patient_id": None,
         "practice_name": None,
         "timezone": None,
         "token_hash": None,
@@ -132,7 +131,6 @@ class CreateAccountTest(unittest.TestCase):
                             "email": STORED,
                             "name": None,
                             "user_type": None,
-                            "patient_id": None,
                             "practice_name": None,
                             "timezone": None,
                         }
@@ -269,7 +267,6 @@ def _person(user_id: str, token: str, user_type: str, *, disabled_at: str | None
         "name": "Operations Admin" if user_type == "admin" else "Maine Orthopedics",
         "email": "admin@example.com" if user_type == "admin" else "office-maine@example.com",
         "user_type": user_type,
-        "patient_id": None,
         "practice_name": None if user_type == "admin" else "Maine Orthopedics",
         "timezone": None if user_type == "admin" else "America/New_York",
         "token_hash": hashlib.sha256(token.encode("utf-8")).hexdigest(),
@@ -474,7 +471,11 @@ class DeleteAccountTest(unittest.TestCase):
         status, body = _call(self._app(gaia), "DELETE", f"/v1/accounts/{USER_ID}", token=ADMIN_TOKEN)
         self.assertEqual(status, 409)
         self.assertEqual(body["error"]["code"], "account_in_use")
-        self.assertEqual(body["error"]["message"], "This account is named by a request or a workflow row, or its patient list is not empty.")
+        self.assertEqual(
+            body["error"]["message"],
+            "This account is named by a request or a workflow row, its patient list is not empty, "
+            "or the member still has a coverage row.",
+        )
         self.assertNotIn(patient, json.dumps(body))
         self.assertNotIn("operations", json.dumps(gaia.calls))
 

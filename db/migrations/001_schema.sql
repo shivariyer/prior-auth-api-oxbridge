@@ -720,54 +720,43 @@ END;
 $$;
 
 -- The patients table means two different things, chosen by the account's role.
--- For an officer the ids are the patients that office may submit. For a
--- reviewer they are the patients that reviewer treats and must not decide.
--- Members and admins have no row. The copy of the name has to match the
--- account, and every id has to be a real patient, once.
+-- For an officer the ids are the members that office may submit. For a
+-- reviewer they are the members that reviewer treats and must not decide.
+-- Members and admins have no row. Every id has to be a real member, once.
+-- The account name is read from users, so the list does not copy it.
 --
 -- The trigger is attached to both tables and deferred. Inserting the account
--- and the list in one transaction is allowed, and renaming the account or
--- changing its role is checked against the list at commit. No list row is a
--- success for a member or admin. RETURN NULL is how an AFTER trigger says the
--- row passed.
+-- and the list in one transaction is allowed, and changing its role is
+-- checked against the list at commit. No list row is a success for a member
+-- or admin. RETURN NULL is how an AFTER trigger says the row passed.
 CREATE FUNCTION app.enforce_patients() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = app, pg_catalog
 AS $$
 DECLARE
-  doctor uuid;
-  row_name text;
   row_patients uuid[];
   account_type text;
-  account_name text;
 BEGIN
   -- From the users side, an account with no list row has nothing to check.
   IF TG_TABLE_NAME = 'users' THEN
-    SELECT p.doctor_id, p.doctor_name, p.patient_ids
-      INTO doctor, row_name, row_patients
+    SELECT p.patient_ids
+      INTO row_patients
     FROM app.patients AS p
     WHERE p.doctor_id = NEW.id;
     IF NOT FOUND THEN
       RETURN NULL;
     END IF;
     account_type := NEW.user_type;
-    account_name := NEW.name;
   ELSE
-    doctor := NEW.doctor_id;
-    row_name := NEW.doctor_name;
     row_patients := NEW.patient_ids;
-    SELECT u.user_type, u.name INTO account_type, account_name
+    SELECT u.user_type INTO account_type
     FROM app.users AS u
-    WHERE u.id = doctor;
+    WHERE u.id = NEW.doctor_id;
   END IF;
 
   IF account_type NOT IN ('officer', 'reviewer') THEN
     RAISE EXCEPTION 'the patients table is only for officers and reviewers'
       USING ERRCODE = '23514', CONSTRAINT = 'patients_user_type';
-  END IF;
-  IF account_name IS NULL OR row_name IS DISTINCT FROM account_name THEN
-    RAISE EXCEPTION 'doctor_name must match the account name'
-      USING ERRCODE = '23514', CONSTRAINT = 'patients_doctor_name';
   END IF;
   IF EXISTS (SELECT 1 FROM unnest(row_patients) AS pid WHERE pid IS NULL)
      OR (
@@ -792,10 +781,41 @@ BEGIN
 END;
 $$;
 
+-- A coverage row's id is the member's account id. The row stays only while
+-- that account is a member, so changing the type is refused while it exists.
+CREATE FUNCTION app.enforce_coverage() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = app, pg_catalog
+AS $$
+DECLARE
+  account_id uuid;
+  account_type text;
+BEGIN
+  IF TG_TABLE_NAME = 'patient_health_coverage' THEN
+    account_id := NEW.patient_id;
+  ELSE
+    account_id := NEW.id;
+    IF NOT EXISTS (
+      SELECT 1 FROM app.patient_health_coverage AS c WHERE c.patient_id = account_id
+    ) THEN
+      RETURN NULL;
+    END IF;
+  END IF;
+  SELECT u.user_type INTO account_type
+  FROM app.users AS u
+  WHERE u.id = account_id;
+  IF account_type IS DISTINCT FROM 'member' THEN
+    RAISE EXCEPTION 'coverage belongs to a member account'
+      USING ERRCODE = '23514', CONSTRAINT = 'coverage_member';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
 -- ---------------------------------------------------------------------------
--- Tables. Order follows foreign keys: permissions and coverage first, then
--- accounts, then the list that points at both, then requests, then the one
--- workflow row that points at a request.
+-- Tables. Order follows foreign keys: permissions, then accounts, then the
+-- coverage row keyed by a member's account id, then the list that points at
+-- both, then requests, then the one workflow row that points at a request.
 -- ---------------------------------------------------------------------------
 
 -- One row per role. Every account of that role gets this list. The role name
@@ -807,31 +827,9 @@ CREATE TABLE app.permissions (
   CONSTRAINT permissions_codes CHECK (app.permissions_known(permissions))
 );
 
--- One row per patient. coverage_end null means the primary span is still open.
--- coverage_list holds any further spans. Whether a span covers a date of
--- service is Milo's filing rule: coverage can be valid on the day of filing
--- and this row must remain readable after that date has passed.
-CREATE TABLE app.patient_health_coverage (
-  patient_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  patient_name text NOT NULL,
-  health_plan_name text NOT NULL,
-  health_plan_id text NOT NULL,
-  coverage_start date NOT NULL,
-  coverage_end date,
-  coverage_list jsonb NOT NULL DEFAULT '[]'::jsonb,
-  CONSTRAINT patient_health_coverage_plan_id_unique UNIQUE (health_plan_id),
-  CONSTRAINT coverage_names_present CHECK (
-    char_length(btrim(patient_name)) > 0
-    AND char_length(btrim(health_plan_name)) > 0
-    AND char_length(btrim(health_plan_id)) > 0
-  ),
-  CONSTRAINT coverage_dates CHECK (coverage_end IS NULL OR coverage_end >= coverage_start),
-  CONSTRAINT coverage_list_valid CHECK (app.coverage_list_valid(coverage_list))
-);
-
 -- An account is an email. user_type stays null until an admin sets it.
--- patient_id is the member's own patient. practice_name and timezone belong
--- to an officer and are copied onto a request at submit time. The token
+-- A member's account id is the patient id. practice_name and timezone belong
+-- to an officer and are read from this row for filing and expiry. The token
 -- columns are the one session: a new login replaces the hash. Milo is not
 -- granted those three columns.
 CREATE TABLE app.users (
@@ -839,7 +837,6 @@ CREATE TABLE app.users (
   name text,
   email public.citext NOT NULL,
   user_type text REFERENCES app.permissions (user_type),
-  patient_id uuid REFERENCES app.patient_health_coverage (patient_id) ON DELETE RESTRICT,
   practice_name text,
   timezone text,
   token_hash text,
@@ -861,18 +858,38 @@ CREATE TABLE app.users (
   -- Logout sets session_revoked_at and leaves the hash in place until the next
   -- login replaces it, so revocation is not tied to the hash being null.
   CONSTRAINT users_session_pair CHECK ((token_hash IS NULL) = (token_expires_at IS NULL)),
-  -- Equality of two booleans: member is exactly the role with a patient_id,
-  -- officer is exactly the role with both a practice name and a timezone, and
-  -- admin is the role that must already have a display name. Any other role,
-  -- including a future auditor, carries none of those links.
+  -- Officer is exactly the role with both a practice name and a timezone, and
+  -- admin is the role that must already have a display name. A member has no
+  -- extra columns: the account id is the patient id. Any other role, including
+  -- a future auditor, carries none of those links.
   CONSTRAINT users_type_fields CHECK (
-    ((user_type = 'member') = (patient_id IS NOT NULL))
-    AND ((user_type = 'officer') = (practice_name IS NOT NULL))
+    ((user_type = 'officer') = (practice_name IS NOT NULL))
     AND ((user_type = 'officer') = (timezone IS NOT NULL))
     AND (user_type IS DISTINCT FROM 'admin' OR name IS NOT NULL)
     AND (practice_name IS NULL OR char_length(btrim(practice_name)) > 0)
   ),
   CONSTRAINT users_timezone_iana CHECK (timezone IS NULL OR app.is_iana_timezone(timezone))
+);
+
+-- One row per member the plan covers. patient_id is that member's account id.
+-- coverage_end null means the primary span is still open. coverage_list holds
+-- any further spans. Whether a span covers a date of service is Milo's filing
+-- rule: coverage can be valid on the day of filing and this row must remain
+-- readable after that date has passed. The member's name stays on users.
+CREATE TABLE app.patient_health_coverage (
+  patient_id uuid PRIMARY KEY REFERENCES app.users (id) ON DELETE RESTRICT,
+  health_plan_name text NOT NULL,
+  health_plan_id text NOT NULL,
+  coverage_start date NOT NULL,
+  coverage_end date,
+  coverage_list jsonb NOT NULL DEFAULT '[]'::jsonb,
+  CONSTRAINT patient_health_coverage_plan_id_unique UNIQUE (health_plan_id),
+  CONSTRAINT coverage_names_present CHECK (
+    char_length(btrim(health_plan_name)) > 0
+    AND char_length(btrim(health_plan_id)) > 0
+  ),
+  CONSTRAINT coverage_dates CHECK (coverage_end IS NULL OR coverage_end >= coverage_start),
+  CONSTRAINT coverage_list_valid CHECK (app.coverage_list_valid(coverage_list))
 );
 
 -- doctor_id is the officer or the reviewer, not a clinical title. The meaning
@@ -881,22 +898,17 @@ CREATE TABLE app.users (
 -- treats nobody.
 CREATE TABLE app.patients (
   doctor_id uuid PRIMARY KEY REFERENCES app.users (id) ON DELETE RESTRICT,
-  doctor_name text NOT NULL,
-  patient_ids uuid[] NOT NULL,
-  CONSTRAINT patients_doctor_name_present CHECK (char_length(btrim(doctor_name)) > 0)
+  patient_ids uuid[] NOT NULL
 );
 
--- Written only after Milo's filing rules pass. practice_name and timezone are
--- copies from the officer, so a later rename of the account does not rewrite
--- history. idempotency_key is unique per requester; several nulls are allowed,
--- because PostgreSQL treats nulls as distinct in a unique constraint. A request
--- with no key is a normal submission from the UI.
+-- Written only after Milo's filing rules pass. Practice name and timezone are
+-- read from the requester's account. idempotency_key is unique per requester;
+-- several nulls are allowed, because PostgreSQL treats nulls as distinct in a
+-- unique constraint. A request with no key is a normal submission from the UI.
 CREATE TABLE app.requests (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   patient_id uuid NOT NULL REFERENCES app.patient_health_coverage (patient_id) ON DELETE RESTRICT,
   requester_id uuid NOT NULL REFERENCES app.users (id) ON DELETE RESTRICT,
-  practice_name text NOT NULL,
-  timezone text NOT NULL,
   procedures jsonb NOT NULL,
   diagnosis text NOT NULL,
   date_of_service date NOT NULL,
@@ -907,8 +919,6 @@ CREATE TABLE app.requests (
   idempotency_key text,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT requests_practice_name_present CHECK (char_length(btrim(practice_name)) > 0),
-  CONSTRAINT requests_timezone_iana CHECK (app.is_iana_timezone(timezone)),
   -- Format only. M54 and M54.5 both match. A real code catalog is out of scope.
   CONSTRAINT requests_diagnosis_format CHECK (
     diagnosis ~ '^[A-Z][0-9][0-9A-Z](\.[0-9A-Z]{1,4})?$'
@@ -964,12 +974,10 @@ CREATE TABLE app.request_workflows (
   CONSTRAINT workflow_steps_valid CHECK (app.steps_valid(steps))
 );
 
--- Reads the design actually does: a member's account by patient, a practice's
--- requests, the expiry scan of pending rows, a reviewer's current assignments,
--- and "is this patient on this list?".
-CREATE INDEX users_patient_id_idx ON app.users (patient_id);
+-- Reads the design actually does: a member's requests, the expiry scan of
+-- pending rows, a reviewer's current assignments, and "is this member on
+-- this list?". Practice name and timezone are read from the requester.
 CREATE INDEX requests_patient_id_idx ON app.requests (patient_id);
-CREATE INDEX requests_practice_name_idx ON app.requests (practice_name);
 CREATE INDEX requests_pending_by_service_date
   ON app.requests (date_of_service)
   WHERE approval_status = 'pending';
@@ -1043,6 +1051,18 @@ DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
 EXECUTE FUNCTION app.enforce_patients();
 
+CREATE CONSTRAINT TRIGGER coverage_member
+AFTER INSERT OR UPDATE ON app.patient_health_coverage
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION app.enforce_coverage();
+
+CREATE CONSTRAINT TRIGGER users_coverage_member
+AFTER INSERT OR UPDATE ON app.users
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION app.enforce_coverage();
+
 -- ---------------------------------------------------------------------------
 -- Service roles. NOLOGIN: the chart creates password users that inherit these.
 -- Gaia sets the role from the service credential. A transaction uses one role
@@ -1082,7 +1102,6 @@ GRANT SELECT (
   name,
   email,
   user_type,
-  patient_id,
   practice_name,
   timezone,
   created_at

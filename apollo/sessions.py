@@ -204,7 +204,6 @@ def _session_user(
                     "name",
                     "email",
                     "user_type",
-                    "patient_id",
                     "practice_name",
                     "timezone",
                     "token_expires_at",
@@ -243,7 +242,7 @@ def _user_by_id(gaia: GaiaClient, user_id: str) -> dict[str, Any] | tuple[int, d
         found = gaia.select(
             {
                 "table": "users",
-                "columns": ["id", "name", "email", "user_type", "patient_id", "practice_name", "timezone"],
+                "columns": ["id", "name", "email", "user_type", "practice_name", "timezone"],
                 "filters": [{"column": "id", "op": "eq", "value": user_id}],
                 "limit": 1,
             }
@@ -277,23 +276,19 @@ def _identity(row: dict[str, Any]) -> dict[str, Any] | tuple[int, dict[str, Any]
     email = row.get("email")
     user_type = row.get("user_type")
     name = row.get("name")
-    patient_id = row.get("patient_id")
     practice_name = row.get("practice_name")
     timezone_name = row.get("timezone")
     if not isinstance(user_id, str) or not isinstance(email, str):
         return failure(500, "internal_error", "The request could not be completed.")
     if user_type is not None and not isinstance(user_type, str):
         return failure(500, "internal_error", "The request could not be completed.")
-    if not _optional_text(name) or not _optional_text(patient_id):
-        return failure(500, "internal_error", "The request could not be completed.")
-    if not _optional_text(practice_name) or not _optional_text(timezone_name):
+    if not _optional_text(name) or not _optional_text(practice_name) or not _optional_text(timezone_name):
         return failure(500, "internal_error", "The request could not be completed.")
     return {
         "user_id": user_id,
         "name": name,
         "email": email,
         "user_type": user_type,
-        "patient_id": patient_id,
         "practice_name": practice_name,
         "timezone": timezone_name,
     }

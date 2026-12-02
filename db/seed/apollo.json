@@ -31,16 +31,38 @@
           "name": "Operations Admin",
           "email": "admin@example.com",
           "user_type": "admin",
-          "patient_id": null,
           "practice_name": null,
           "timezone": null
         },
         {
-          "id": "55555555-5555-4555-8555-555555555555",
-          "name": null,
+          "id": "6b9f1c2a-1111-4222-8333-444455556666",
+          "name": "Alex Rivera",
           "email": "member@example.com",
           "user_type": "member",
-          "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
+          "practice_name": null,
+          "timezone": null
+        },
+        {
+          "id": "7c0e2d3b-2222-4333-8444-555566667777",
+          "name": "Blake Chen",
+          "email": "blake@example.com",
+          "user_type": "member",
+          "practice_name": null,
+          "timezone": null
+        },
+        {
+          "id": "8d1f3e4c-3333-4444-8555-666677778888",
+          "name": "Casey Nguyen",
+          "email": "casey@example.com",
+          "user_type": "member",
+          "practice_name": null,
+          "timezone": null
+        },
+        {
+          "id": "9e2a4f5d-4444-4555-8666-777788889999",
+          "name": "Dana Ortiz",
+          "email": "dana@example.com",
+          "user_type": "member",
           "practice_name": null,
           "timezone": null
         },
@@ -49,7 +71,6 @@
           "name": "Maine Orthopedics",
           "email": "office-maine@example.com",
           "user_type": "officer",
-          "patient_id": null,
           "practice_name": "Maine Orthopedics",
           "timezone": "America/New_York"
         },
@@ -58,7 +79,6 @@
           "name": "Hawaii Clinic",
           "email": "office-hawaii@example.com",
           "user_type": "officer",
-          "patient_id": null,
           "practice_name": "Hawaii Clinic",
           "timezone": "Pacific/Honolulu"
         },
@@ -67,7 +87,6 @@
           "name": "Nurse Reviewer",
           "email": "reviewer-nurse@example.com",
           "user_type": "reviewer",
-          "patient_id": null,
           "practice_name": null,
           "timezone": null
         },
@@ -76,7 +95,6 @@
           "name": "Physician Reviewer",
           "email": "reviewer-physician@example.com",
           "user_type": "reviewer",
-          "patient_id": null,
           "practice_name": null,
           "timezone": null
         }
@@ -88,7 +106,6 @@
       "rows": [
         {
           "doctor_id": "1a2b3c4d-5555-4666-8777-888899990000",
-          "doctor_name": "Maine Orthopedics",
           "patient_ids": [
             "6b9f1c2a-1111-4222-8333-444455556666",
             "7c0e2d3b-2222-4333-8444-555566667777"
@@ -96,17 +113,14 @@
         },
         {
           "doctor_id": "8d7c6b5a-4444-4555-8666-777788889999",
-          "doctor_name": "Hawaii Clinic",
           "patient_ids": ["8d1f3e4c-3333-4444-8555-666677778888"]
         },
         {
           "doctor_id": "2b3c4d5e-6666-4777-8888-999900001111",
-          "doctor_name": "Nurse Reviewer",
           "patient_ids": []
         },
         {
           "doctor_id": "3c4d5e6f-7777-4888-8999-000011112222",
-          "doctor_name": "Physician Reviewer",
           "patient_ids": ["7c0e2d3b-2222-4333-8444-555566667777"]
         }
       ]

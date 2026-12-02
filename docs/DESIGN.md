@@ -50,7 +50,7 @@ The challenge README, the utilization-management note, and the service sketch we
 5. **`partial` is a real status.** Reviewers approve or deny each procedure, and a request can mix both. Forcing that into approved or denied would lie. Request status is derived from the lines: all approved → `approved`, all denied → `denied`, mixed → `partial`.
 6. **`expired` means the date of service passed with no decision.** Nothing in the requirements defines it. A pending request expires when the practice-local calendar date moves past the date of service. Retro review is out of scope, so an expired request cannot be decided. An approved, denied, or partial request stays in that status; expiry does not rewrite a decision. Milo performs expiry. Clients cannot set it.
 7. **`UpdateRequest` is a command, not a status write.** A free-form "set status to approved" is how last year's audit bug happened. The operation accepts an action: `pick_up`, `reassign`, or `decide`. A body that contains a raw status is refused.
-8. **Six tables, not fifteen.** The working set is the list in [SCHEMA.md](SCHEMA.md): `users`, `permissions`, `patient_health_coverage`, `patients`, `requests`, and `request_workflows`. Procedure lines live inside the request. Coverage lives on the patient. The office panel and the treating list share `patients`. The audit trail is the `steps` array on the one workflow row.
+8. **Six tables, not fifteen.** The working set is the list in [SCHEMA.md](SCHEMA.md): `users`, `permissions`, `patient_health_coverage`, `patients`, `requests`, and `request_workflows`. Procedure lines live inside the request. Coverage is keyed by the member's account id, and the member's name stays on the account. The office panel and the treating list share `patients`. The audit trail is the `steps` array on the one workflow row.
 9. **Gaia is not an open SQL connection.** `SelectRows` and `UpdateRows` stay, and the interface adds `InsertRows`, `DeleteRows`, and `ExecuteTransaction`. `DeleteRows` lets Apollo remove a `patients` row or a `users` row. Requests and workflow rows cannot be deleted. A decision and its audit event commit in one transaction. Database constraints reject an approved, denied, or partial request that has no deciding reviewer.
 10. **One account has one user type, and permissions belong to the type.** The values are `member`, `officer`, `reviewer`, and `admin`. A physician who also submits requests needs a second email. Two reviewers always have the same permissions; narrowing one person means adding a user type, not a per-user grant. A treating relationship is that reviewer's row in `patients`, and it blocks them even though their user type is only `reviewer`.
 11. **Office visibility is the whole practice.** "Offices see the requests they submitted" is read as the practice, not the individual staff account. Staff share the work.
@@ -58,7 +58,7 @@ The challenge README, the utilization-management note, and the service sketch we
 13. **More than 30 units is refused.** The note says it is almost always a typo. The submission is rejected with a message that names the procedure and tells the office to enter 30 or fewer. Thirty is accepted. There is no override.
 14. **Code checks are format checks.** CPT, HCPCS, and ICD-10 are validated by shape. A well-formed code is accepted even if it is not a real billed code. A code catalog is not part of this design.
 15. **Denial reasons and clinical notes stay inside the plan, with one exception.** Members never receive clinical notes or denial reasons. Offices never receive denial reasons. Offices do receive the clinical note they wrote, and they receive each procedure's approved or denied outcome. Reviewers and operations admins receive notes and reasons.
-16. **The date window uses the officer's timezone.** Offices run from Maine to Hawaii. There is no practice table. `users.timezone` is the IANA timezone for an officer, and SubmitRequest copies it onto the request. "Already happened" and "more than a year out" use that timezone. The date of service may be today. Yesterday is rejected. A date 365 days out is accepted. A date 366 days out is rejected.
+16. **The date window uses the officer's timezone.** Offices run from Maine to Hawaii. There is no practice table. `users.timezone` is the IANA timezone for an officer. The request stores that officer and reads the timezone from the account. "Already happened" and "more than a year out" use the officer's current timezone, as does expiry. A later change to the timezone is what a later filing check and the expiry loop both use. The date of service may be today. Yesterday is rejected. A date 365 days out is accepted. A date 366 days out is rejected.
 
 ## 3. High-level design
 
@@ -96,7 +96,7 @@ sequenceDiagram
 
   Office->>Milo: SubmitRequest
   Milo->>Apollo: Resolve session
-  Apollo-->>Milo: User, user type, permissions, patient list, timezone
+  Apollo-->>Milo: Account id, user type, permissions, practice name, timezone, and patient list
   Milo->>Gaia: Read patient coverage
   alt Filing rules fail
     Milo-->>Office: 422 with every issue. Nothing is written.
@@ -123,7 +123,7 @@ sequenceDiagram
 
 **Milo** is the deep module. Callers learn a short list of operations. Behind them sit filing rules, the queue, treating-relationship exclusions, per-line decisions, status derivation, redaction, idempotency, and the audit trail.
 
-**Apollo** answers "who is this session, and what may they do?" It does not know what an authorization request is. Other services forward the caller's bearer token to Apollo. They do not trust a user id sent by the client. Only an admin may delete, disable, or enable an account. Apollo checks that session before it asks Gaia to change the `users` row. Delete refuses an account named by a request or a workflow row, and an account whose patient list is non-empty. An empty patient list is removed in the same transaction as the account. A disabled account keeps its row. It cannot log in, and its current session stops working, until an admin enables it.
+**Apollo** answers "who is this session, and what may they do?" It does not know what an authorization request is. Other services forward the caller's bearer token to Apollo. They do not trust a user id sent by the client. A member's account id is the patient id, and that id is the key of the member's coverage row. Only an admin may delete, disable, or enable an account. Apollo checks that session before it asks Gaia to change the `users` row. Delete refuses an account named by a request or a workflow row, an account whose patient list is non-empty, and a member who still has a coverage row. An empty patient list is removed in the same transaction as the account. A disabled account keeps its row. It cannot log in, and its current session stops working, until an admin enables it.
 
 **Gaia** is the only SQL speaker. Its interface is select, insert, update, delete of a `patients` or `users` row, and a transaction of those. It hides SQL, the allowlist, database roles, and transactions. It does not know filing rules or permissions. That ignorance is safe only because of the walls in section 3.4.
 
@@ -208,7 +208,7 @@ Operations, paths, request and response bodies, and error codes are in [API.md](
 
 ### Expiry
 
-Milo runs a loop every five minutes. It selects `pending` requests whose date of service is before today in that request's `timezone`, and for each one commits a transaction: set `approval_status` to `expired` only if it is still `pending`, and append an `expired` step with `actor_kind` `system` and a null actor. A request decided between the select and the update stays decided, because the update matches zero rows and the transaction writes nothing.
+Milo runs a loop every five minutes. It selects `pending` requests whose date of service is before today in the requester's current timezone, and for each one commits a transaction: set `approval_status` to `expired` only if it is still `pending`, and append an `expired` step with `actor_kind` `system` and a null actor. A request decided between the select and the update stays decided, because the update matches zero rows and the transaction writes nothing.
 
 ### Propylon screens
 
@@ -225,7 +225,7 @@ Propylon is a server-rendered client. The browser sends the session cookie to Pr
 | Queue | Reviewer | Lists `queue=unassigned`. A request for a patient on this reviewer's list is absent. Pick up posts `pick_up` |
 | My assignments | Reviewer | Lists `assigned_to=me`. The decision form has one control per line and a reason box that is required when the line is denied. Submit posts `decide` once |
 | All requests | Admin | Lists every status. Opening one is a ViewRequest and includes the audit trail. The reassign control posts `reassign` |
-| Accounts | Admin | Sets user type, and for an officer the practice name, timezone, and patient list. For a reviewer, the patient list is who they treat. Deletes an account that no request or workflow row names and whose patient list is empty. Disables and enables an account. A disabled account keeps its row and cannot log in until it is enabled |
+| Accounts | Admin | Sets user type, and for an officer the practice name, timezone, and member list. For a reviewer, the member list is who they treat. A member's account id is the patient id. Deletes an account that no request or workflow row names, whose patient list is empty, and, for a member, who has no coverage row. Disables and enables an account. A disabled account keeps its row and cannot log in until it is enabled |
 
 ### Partners
 
@@ -242,18 +242,21 @@ Synthetic. Enough to exercise every rule from Propylon without hand-written SQL.
 | Email | User type | Linked to |
 | --- | --- | --- |
 | `admin@example.com` | admin | — |
-| `member@example.com` | member | Patient A |
+| `member@example.com` | member | Alex Rivera, Patient A. Account id `6b9f1c2a-1111-4222-8333-444455556666` |
+| `blake@example.com` | member | Blake Chen, Patient B. Account id `7c0e2d3b-2222-4333-8444-555566667777` |
+| `casey@example.com` | member | Casey Nguyen, Patient C. Account id `8d1f3e4c-3333-4444-8555-666677778888` |
+| `dana@example.com` | member | Dana Ortiz, Patient D. Account id `9e2a4f5d-4444-4555-8666-777788889999` |
 | `office-maine@example.com` | officer | Practice name Maine Orthopedics, timezone `America/New_York`, patients A and B |
 | `office-hawaii@example.com` | officer | Practice name Hawaii Clinic, timezone `Pacific/Honolulu`, patient C |
 | `reviewer-nurse@example.com` | reviewer | `patient_ids` empty |
 | `reviewer-physician@example.com` | reviewer | `patient_ids` is Patient B |
 
-Patients, each one row in `patient_health_coverage`:
+Each member has one `patient_health_coverage` row whose `patient_id` is that account's id. The member's name is `users.name`.
 
 - Patient A, coverage open-ended. The happy path for Maine.
 - Patient B, coverage open-ended, on the Maine list. The physician reviewer does not see this patient's requests and cannot be reassigned onto them. The nurse can pick them up.
 - Patient C, on the Hawaii list, `coverage_end` already past. Used to show `coverage_inactive`.
-- Patient D, covered, and in nobody's `patients` row. Used to show `patient_not_linked`. The id is printed in the seed output for the demo.
+- Patient D, covered, and in nobody's `patients` row. Used to show `patient_not_linked`. The account id is printed in the seed output for the demo.
 
 `permissions` is seeded with the four lists from section 4. No requests are seeded. The queue starts empty so a walkthrough is the real workflow.
 

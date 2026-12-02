@@ -21,7 +21,7 @@ A single access grant shared by every **Account** of one **Role**, such as submi
 _Avoid_: role
 
 **Member**:
-A patient the plan covers.
+A patient the plan covers. The member's account id is the id of their **Coverage**.
 _Avoid_: patient, user, beneficiary
 
 **Provider office**:

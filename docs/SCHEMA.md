@@ -3,12 +3,11 @@
 ## users
 
 - `id` (`uuid`, primary key) — Account id. Login fails when the email is not in this table.
-- `name` (`text`, nullable) — Display name. Null until an admin sets it.
+- `name` (`text`, nullable) — Display name. For a member, this is the patient's name. Null until an admin sets it.
 - `email` (`citext`, unique, required) — Login address, stored trimmed and lowercased.
-- `user_type` (`text`, nullable) — `member`, `officer`, `reviewer`, or `admin`. Null until an admin sets it.
-- `patient_id` (`uuid`, nullable) — Member only. The patient this account sees. References `patient_health_coverage`.
-- `practice_name` (`text`, nullable) — Officer only. The practice name copied onto requests at submit time.
-- `timezone` (`text`, nullable) — Officer only. IANA timezone used for the date-of-service window.
+- `user_type` (`text`, nullable) — `member`, `officer`, `reviewer`, or `admin`. Null until an admin sets it. A member's account id is the patient id.
+- `practice_name` (`text`, nullable) — Officer only. The practice name shown for that officer's requests.
+- `timezone` (`text`, nullable) — Officer only. IANA timezone. SubmitRequest and expiry use the requester's current value.
 - `token_hash` (`text`, unique, nullable) — Hash of the current bearer token. One session per account.
 - `token_expires_at` (`timestamptz`, nullable) — When the current session expires. Twelve hours from login.
 - `session_revoked_at` (`timestamptz`, nullable) — Set by logout. A session is usable only while this is null and the token has not expired.
@@ -22,8 +21,7 @@
 
 ## patient_health_coverage
 
-- `patient_id` (`uuid`, primary key) — Patient id.
-- `patient_name` (`text`, required) — Patient's name.
+- `patient_id` (`uuid`, primary key) — The member's account id. References `users`. A coverage row belongs to a member.
 - `health_plan_name` (`text`, required) — Name of the plan on the primary coverage span.
 - `health_plan_id` (`text`, unique, required) — Plan member id shown to the office.
 - `coverage_start` (`date`, required) — First day the primary span covers.
@@ -36,17 +34,14 @@
 
 ## patients
 
-- `doctor_id` (`uuid`, primary key) — The officer or reviewer. References `users`. Members and admins have no row.
-- `doctor_name` (`text`, required) — Copied from `users.name`.
-- `patient_ids` (`uuid[]`, required) — Officer: patients this office may submit for. Reviewer: patients this reviewer treats and must not review.
+- `doctor_id` (`uuid`, primary key) — The officer or reviewer. References `users`. The name is that account's `name`. Members and admins have no row.
+- `patient_ids` (`uuid[]`, required) — Member account ids. Officer: members this office may submit for. Reviewer: members this reviewer treats and must not review.
 
 ## requests
 
 - `id` (`uuid`, primary key) — Authorization request id. Written only after the filing rules pass.
-- `patient_id` (`uuid`, required) — The patient. References `patient_health_coverage`.
-- `requester_id` (`uuid`, required) — The officer who submitted. References `users`.
-- `practice_name` (`text`, required) — Copied from the officer at submit time.
-- `timezone` (`text`, required) — Copied from the officer. Expiry compares the date of service with today in this timezone.
+- `patient_id` (`uuid`, required) — The member's account id. References `patient_health_coverage`.
+- `requester_id` (`uuid`, required) — The officer who submitted. References `users`. Practice name and timezone are read from this account.
 - `procedures` (`jsonb`, required) — One object per procedure:
   - `line_number` (`int`) — Starts at 1. Unique inside the array.
   - `code` (`text`) — CPT or HCPCS code, stored uppercased.

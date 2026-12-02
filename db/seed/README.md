@@ -1,8 +1,8 @@
 # Seed data
 
-The accounts and patients from design section 7. No requests are seeded. Load `sample.sql`, or `apollo.json` after the coverage rows exist. They share primary keys, so loading both stops on the first duplicate.
+The accounts and patients from design section 7. No requests are seeded. Each member's account id is that member's coverage id. Load `sample.sql`. It inserts the accounts before coverage, because a coverage row references the member account. `apollo.json` is the same accounts and lists; loading both stops on the first duplicate.
 
-`sample.sql` is the full seed, run once as the database owner against an empty database. It inserts the four permission lists, coverage for patients A through D, the six accounts, and the patient lists. Patient C's coverage ended on 2024-12-31. Patient D is covered and on nobody's list; the script prints that id. Coverage cannot be inserted through Gaia.
+`sample.sql` is the full seed, run once as the database owner against an empty database. It inserts the four permission lists, the nine accounts, coverage for the four members, and the patient lists. Patient C's coverage ended on 2024-12-31. Patient D is covered and on nobody's list; the script prints that account id. Coverage cannot be inserted through Gaia, so `apollo.json` can run only after those four coverage rows exist.
 
 ```bash
 docker exec -i prior-auth-postgres-1 psql -U postgres -d prior_auth -v ON_ERROR_STOP=1 < db/seed/sample.sql

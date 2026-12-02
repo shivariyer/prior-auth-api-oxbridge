@@ -33,7 +33,7 @@ Column definitions are in [SCHEMA.md](SCHEMA.md).
 
 ## Milo
 
-Prior authorization. Base URL `http://milo.localhost`. Every call requires a bearer token. Milo resolves that token with Apollo. The caller's user type, patient, practice name, timezone, and patient list come from the session. A client-supplied user id is ignored.
+Prior authorization. Base URL `http://milo.localhost`. Every call requires a bearer token. Milo resolves that token with Apollo. The caller's user type, name, practice name, timezone, and patient list come from the session. A member's patient id is that account's user id. A client-supplied user id is ignored.
 
 - [SubmitRequest](#submitrequest)
 - [ViewRequest](#viewrequest)
@@ -48,7 +48,7 @@ Permission: `submit_request`.
 Arguments:
 
 - `Idempotency-Key` (header, optional) — scoped to the caller. Stored only when a request is created. A failed call is not remembered: repeating it runs the rules again. After a 201, the same key and the same body return that request. The same key with a different body returns 409 `idempotency_conflict`.
-- `patient_id` (`uuid`, required) — the patient the request is for.
+- `patient_id` (`uuid`, required) — the member this request is for. This is that member's account id.
 - `diagnosis` (`text`, required) — an ICD-10 code, for example `M54.5`.
 - `date_of_service` (`date`, required) — the planned date of the procedures.
 - `requester_notes` (`text`, optional) — clinical note from the office. At most 10,000 characters.
@@ -67,10 +67,10 @@ Returns:
   - `diagnosis` (`text`)
   - `approval_status` (`text`) — `pending`
   - `procedures` (array) — `line_number`, `code`, `code_system`, `units`, `decision` (`pending`)
-  - `patient_id` (`uuid`)
+  - `patient_id` (`uuid`) — the member's account id.
   - `health_plan_id` (`text`)
-  - `patient_name` (`text`)
-  - `practice_name` (`text`)
+  - `patient_name` (`text`) — the member's account name.
+  - `practice_name` (`text`) — the requester's practice name.
   - `requester_notes` (`text`, nullable)
   - `created_at` (`timestamptz`)
 - **422** `submission_invalid` — `error.code`, `error.message`, and `error.issues`. Each issue has `field`, `code`, and `message`. Every applicable code is included:
@@ -145,8 +145,8 @@ Arguments:
 
 - `id` (path, optional) — when present, return that one request. When absent, return a list.
 - `approval_status` (query, optional) — `pending`, `approved`, `denied`, `partial`, or `expired`.
-- `patient_id` (query, optional) — a member may only pass their own.
-- `practice_name` (query, optional) — an officer may only pass their own.
+- `patient_id` (query, optional) — a member may only pass their own account id.
+- `practice_name` (query, optional) — an officer may only pass their own. The filter matches the requester's practice name.
 - `queue` (query, optional) — `unassigned`.
 - `assigned_to` (query, optional) — `me`. Reviewer only.
 - `limit` (query, optional) — default 50, maximum 200.
@@ -156,8 +156,8 @@ A filter that would show more than the caller's scope is ignored. Order is `crea
 
 Who is in the result:
 
-- `view_own_requests` — requests for the caller's patient.
-- `view_practice_requests` — requests with the caller's practice name.
+- `view_own_requests` — requests whose patient id is the caller's account id.
+- `view_practice_requests` — requests whose requester's practice name is the caller's.
 - `view_queue` and `view_assigned` — pending unassigned requests whose patient is not on this reviewer's list, requests assigned to this reviewer, and requests this reviewer decided.
 - `view_all` — every request. 404 only when the id does not exist.
 
@@ -165,7 +165,7 @@ Returns:
 
 - **200** — one request when `id` is set. `{ "requests": [ ... ] }` when it is not. The list omits `events`. While a request is `pending` or `expired`, every procedure `decision` is `pending` and `denial_reason` is absent.
   - **Member** — `id` (`uuid`), `date_of_service` (`date`), `diagnosis` (`text`), `approval_status` (`text`), `procedures` (array of `line_number`, `code`, `code_system`, `units`, `decision`).
-  - **Officer** — the member fields, plus `patient_id` (`uuid`), `health_plan_id` (`text`), `patient_name` (`text`), `practice_name` (`text`), `requester_notes` (`text`, nullable), `created_at` (`timestamptz`).
+  - **Officer** — the member fields, plus `patient_id` (`uuid`, the member's account id), `health_plan_id` (`text`), `patient_name` (`text`, that member's account name), `practice_name` (`text`, the requester's practice name), `requester_notes` (`text`, nullable), `created_at` (`timestamptz`).
   - **Reviewer** — the officer fields, plus `assigned_to` (`uuid`, nullable), `assigned_date` (`timestamptz`, nullable), `last_reviewed_by` (`uuid`, nullable), `last_reviewed_at` (`timestamptz`, nullable), and `denial_reason` (`text`, nullable) on each procedure.
   - **Caller with `view_audit`** — the reviewer fields, and on a single request only, `events` (array), oldest first. Each event has `action` (`text`: `submitted`, `picked_up`, `reassigned`, `decided`, or `expired`), `actor_kind` (`text`: `user` or `system`), `actor_user_id` (`uuid`, nullable; null on the system `expired` step), `at` (`timestamptz`), `assigned_to` (`uuid`, nullable), `outcome` (`text`, nullable; set on `decided`), and on `decided` a `procedures` array of `line_number`, `decision`, and `denial_reason` when the caller also holds `view_denial_reason`. A caller without `view_audit` gets the same request with `events` absent. That is not a 403.
 - **401** — `error.code` `session_invalid`, `error.message`.
@@ -278,7 +278,7 @@ Arguments:
 
 Returns:
 
-- **200** — the reviewer and admin projection from [ViewRequest](#viewrequest): `id`, `date_of_service`, `diagnosis`, `approval_status`, `procedures` (`line_number`, `code`, `code_system`, `units`, `decision`, `denial_reason`), `patient_id`, `health_plan_id`, `patient_name`, `practice_name`, `requester_notes`, `created_at`, `assigned_to`, `assigned_date`, `last_reviewed_by`, `last_reviewed_at`. After `pick_up` or `reassign`, `approval_status` is still `pending` and `assigned_to` is the new reviewer. After `decide`, `approval_status` is `approved`, `denied`, or `partial`, and `last_reviewed_by` is set.
+- **200** — the reviewer and admin projection from [ViewRequest](#viewrequest): `id`, `date_of_service`, `diagnosis`, `approval_status`, `procedures` (`line_number`, `code`, `code_system`, `units`, `decision`, `denial_reason`), `patient_id`, `health_plan_id`, `patient_name`, `practice_name`, `requester_notes`, `created_at`, `assigned_to`, `assigned_date`, `last_reviewed_by`, `last_reviewed_at`. `patient_name` and `practice_name` are read from the member and requester accounts. After `pick_up` or `reassign`, `approval_status` is still `pending` and `assigned_to` is the new reviewer. After `decide`, `approval_status` is `approved`, `denied`, or `partial`, and `last_reviewed_by` is set.
 - **400** `invalid_action` — `error.code`, `error.message`. The body has no `action`, or `action` is not one of the three values.
 - **403** `treating_conflict` — `error.code`, `error.message`. The caller or the reassign target treats this patient.
 - **403** — `error.code`, `error.message`. `decide` when the caller is not the assigned reviewer, or the caller lacks the permission for the action.
@@ -397,7 +397,7 @@ Content-Type: application/json
 
 `DELETE /v1/accounts/{user_id}`
 
-Requires an admin's bearer token. The path may name the caller's own account. Deletes that account. An officer or reviewer whose patient list is empty loses that `patients` row in the same transaction. An account named by a request or a workflow row stays. An account whose patient list is non-empty stays too, and so does that list.
+Requires an admin's bearer token. The path may name the caller's own account. Deletes that account. An officer or reviewer whose patient list is empty loses that `patients` row in the same transaction. An account named by a request or a workflow row stays. An account whose patient list is non-empty stays too, and so does that list. A member who still has a coverage row stays, because that row references the account.
 
 Arguments:
 
@@ -409,7 +409,7 @@ Returns:
 - **401** `session_invalid` — `error.code`, `error.message`.
 - **403** — `error.code`, `error.message`. The caller is not an admin.
 - **404** — `error.code`, `error.message`. Unknown `user_id`.
-- **409** `account_in_use` — `error.code`, `error.message`. The account is named by a request or a workflow row, or its patient list is non-empty. Nothing is deleted.
+- **409** `account_in_use` — `error.code`, `error.message`. The account is named by a request or a workflow row, its patient list is non-empty, or the member still has a coverage row. Nothing is deleted.
 
 Example call:
 
@@ -573,7 +573,7 @@ Arguments:
 
 Returns:
 
-- **200** — `user_id` (`uuid`), `name` (`text`, nullable), `email` (`text`), `user_type` (`text`, nullable), `permissions` (`text[]`), `patient_id` (`uuid`, nullable), `practice_name` (`text`, nullable), `timezone` (`text`, nullable), `patient_ids` (`uuid[]`).
+- **200** — `user_id` (`uuid`), `name` (`text`, nullable), `email` (`text`), `user_type` (`text`, nullable), `permissions` (`text[]`), `practice_name` (`text`, nullable), `timezone` (`text`, nullable), `patient_ids` (`uuid[]`). For a member, `user_id` is the patient id. `patient_ids` lists member account ids.
 - **401** `session_invalid` — `error.code`, `error.message`.
 - **403** — `error.code`, `error.message`. The caller is neither this user nor a holder of `manage_permissions`.
 - **404** — `error.code`, `error.message`. Unknown `user_id`.
@@ -598,7 +598,6 @@ Content-Type: application/json
   "email": "office-maine@example.com",
   "user_type": "officer",
   "permissions": ["submit_request", "view_practice_requests", "view_clinical_note"],
-  "patient_id": null,
   "practice_name": "Maine Orthopedics",
   "timezone": "America/New_York",
   "patient_ids": [
@@ -612,25 +611,25 @@ Content-Type: application/json
 
 `PUT /v1/users/{user_id}/permissions`
 
-Permission: `manage_permissions`. Sets this user's type and the links that type requires. The permission list itself comes from the `permissions` row for the type, not from this body.
+Permission: `manage_permissions`. Sets this user's type and the links that type requires. The permission list itself comes from the `permissions` row for the type, not from this body. A member has no practice name, timezone, or patient list: the member's account id is the patient id. A member who has a coverage row stays a member.
 
 Arguments:
 
 - `user_id` (path, required) — the account to update.
 - `user_type` (`text`, required) — `member`, `officer`, `reviewer`, or `admin`.
 - `name` (`text`, required for `admin`, optional otherwise) — display name.
-- `patient_id` (`uuid`, required for `member`) — the patient this account sees. Must not be sent for the other types.
 - `practice_name` (`text`, required for `officer`) — must not be sent for the other types.
 - `timezone` (`text`, required for `officer`) — an IANA timezone. Must not be sent for the other types.
-- `patient_ids` (`uuid[]`, required for `officer` and `reviewer`) — for an officer, patients this office may submit for. For a reviewer, patients they treat. Empty when a reviewer treats nobody. Must not be sent for `member` or `admin`.
+- `patient_ids` (`uuid[]`, required for `officer` and `reviewer`) — member account ids. For an officer, members this office may submit for. For a reviewer, members they treat. Empty when a reviewer treats nobody. Must not be sent for `member` or `admin`.
 
 Returns:
 
-- **200** — the [GetPermissions](#getpermissions) body: `user_id`, `name`, `email`, `user_type`, `permissions`, `patient_id`, `practice_name`, `timezone`, `patient_ids`.
+- **200** — the [GetPermissions](#getpermissions) body: `user_id`, `name`, `email`, `user_type`, `permissions`, `practice_name`, `timezone`, `patient_ids`.
 - **400** `invalid_permissions` — `error.code`, `error.message`. Unknown type, or the links do not match the type.
 - **401** `session_invalid` — `error.code`, `error.message`.
 - **403** — `error.code`, `error.message`. The caller lacks `manage_permissions`.
 - **404** — `error.code`, `error.message`. Unknown user, or a patient id that does not exist.
+- **409** `account_in_use` — `error.code`, `error.message`. This member has a coverage row, so the type stays `member`.
 
 Example call:
 
@@ -664,7 +663,6 @@ Content-Type: application/json
   "email": "office-maine@example.com",
   "user_type": "officer",
   "permissions": ["submit_request", "view_practice_requests", "view_clinical_note"],
-  "patient_id": null,
   "practice_name": "Maine Orthopedics",
   "timezone": "America/New_York",
   "patient_ids": [
@@ -729,7 +727,7 @@ Arguments:
 
 Returns:
 
-- **200** — the [GetPermissions](#getpermissions) body: `user_id`, `name`, `email`, `user_type`, `permissions`, `patient_id`, `practice_name`, `timezone`, `patient_ids`.
+- **200** — the [GetPermissions](#getpermissions) body: `user_id`, `name`, `email`, `user_type`, `permissions`, `practice_name`, `timezone`, `patient_ids`.
 - **401** `session_invalid` — `error.code`, `error.message`. The token is unknown or past `token_expires_at`, or it is revoked and the account can log in.
 - **403** `account_disabled` — `error.code`, `error.message`. The account is disabled. Disable's revocation uses this code until the account is enabled.
 
@@ -753,7 +751,6 @@ Content-Type: application/json
   "email": "office-maine@example.com",
   "user_type": "officer",
   "permissions": ["submit_request", "view_practice_requests", "view_clinical_note"],
-  "patient_id": null,
   "practice_name": "Maine Orthopedics",
   "timezone": "America/New_York",
   "patient_ids": [
@@ -875,8 +872,6 @@ X-Actor-Service: milo
       "id": "9c0d1e2f-3333-4444-8555-666677778888",
       "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
       "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
-      "practice_name": "Maine Orthopedics",
-      "timezone": "America/New_York",
       "procedures": [
         { "line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null },
         { "line_number": 2, "code": "72148", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null }
@@ -903,8 +898,6 @@ Content-Type: application/json
       "id": "9c0d1e2f-3333-4444-8555-666677778888",
       "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
       "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
-      "practice_name": "Maine Orthopedics",
-      "timezone": "America/New_York",
       "procedures": [
         { "line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null },
         { "line_number": 2, "code": "72148", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null }
@@ -980,7 +973,7 @@ Content-Type: application/json
 
 `POST /v1/rows/delete`
 
-Apollo only. Deletes `patients` or `users` rows chosen by filters. A request, workflow row, permission list, or coverage row cannot be deleted. Only an admin may delete a `users` row; Apollo checks the session before it calls this. A `users` row that still has a patient list, or that a request or workflow row names, is refused by the database.
+Apollo only. Deletes `patients` or `users` rows chosen by filters. A request, workflow row, permission list, or coverage row cannot be deleted. Only an admin may delete a `users` row; Apollo checks the session before it calls this. A `users` row that still has a patient list, a coverage row, or that a request or workflow row names, is refused by the database.
 
 Arguments:
 
@@ -1059,8 +1052,6 @@ X-Actor-Service: milo
           "id": "9c0d1e2f-3333-4444-8555-666677778888",
           "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
           "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
-          "practice_name": "Maine Orthopedics",
-          "timezone": "America/New_York",
           "procedures": [
             { "line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null }
           ],
@@ -1108,8 +1099,6 @@ Content-Type: application/json
           "id": "9c0d1e2f-3333-4444-8555-666677778888",
           "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
           "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
-          "practice_name": "Maine Orthopedics",
-          "timezone": "America/New_York",
           "procedures": [
             { "line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null }
           ],

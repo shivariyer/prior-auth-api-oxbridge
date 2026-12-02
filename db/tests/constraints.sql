@@ -74,35 +74,35 @@ INSERT INTO app.permissions (user_type, permissions) VALUES
   ('reviewer', ARRAY['view_queue', 'pick_up_request', 'decide_request', 'view_assigned', 'view_clinical_note', 'view_denial_reason']),
   ('admin', ARRAY['reassign_request', 'view_all', 'view_clinical_note', 'view_denial_reason', 'view_audit', 'manage_permissions']);
 
+INSERT INTO app.users (id, name, email, user_type, practice_name, timezone) VALUES
+  ('4d5e6f70-8888-4999-8aaa-111122223333', 'Operations Admin', 'admin@example.com', 'admin', NULL, NULL),
+  ('6b9f1c2a-1111-4222-8333-444455556666', 'Alex Rivera', 'member@example.com', 'member', NULL, NULL),
+  ('7c0e2d3b-2222-4333-8444-555566667777', 'Blake Chen', 'blake@example.com', 'member', NULL, NULL),
+  ('1a2b3c4d-5555-4666-8777-888899990000', 'Maine Orthopedics', 'office-maine@example.com', 'officer', 'Maine Orthopedics', 'America/New_York'),
+  ('8d7c6b5a-4444-4555-8666-777788889999', 'Hawaii Clinic', 'office-hawaii@example.com', 'officer', 'Hawaii Clinic', 'Pacific/Honolulu'),
+  ('2b3c4d5e-6666-4777-8888-999900001111', 'Nurse Reviewer', 'reviewer-nurse@example.com', 'reviewer', NULL, NULL),
+  ('3c4d5e6f-7777-4888-8999-000011112222', 'Physician Reviewer', 'reviewer-physician@example.com', 'reviewer', NULL, NULL);
+
 INSERT INTO app.patient_health_coverage (
-  patient_id, patient_name, health_plan_name, health_plan_id, coverage_start, coverage_end
+  patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end
 ) VALUES
-  ('6b9f1c2a-1111-4222-8333-444455556666', 'Alex Rivera', 'Oxbridge PPO', 'OXB-1001', '2020-01-01', NULL),
-  ('7c0e2d3b-2222-4333-8444-555566667777', 'Blake Chen', 'Oxbridge PPO', 'OXB-1002', '2020-01-01', NULL);
+  ('6b9f1c2a-1111-4222-8333-444455556666', 'Oxbridge PPO', 'OXB-1001', '2020-01-01', NULL),
+  ('7c0e2d3b-2222-4333-8444-555566667777', 'Oxbridge PPO', 'OXB-1002', '2020-01-01', NULL);
 
-INSERT INTO app.users (id, name, email, user_type, patient_id, practice_name, timezone) VALUES
-  ('4d5e6f70-8888-4999-8aaa-111122223333', 'Operations Admin', 'admin@example.com', 'admin', NULL, NULL, NULL),
-  ('1a2b3c4d-5555-4666-8777-888899990000', 'Maine Orthopedics', 'office-maine@example.com', 'officer', NULL, 'Maine Orthopedics', 'America/New_York'),
-  ('8d7c6b5a-4444-4555-8666-777788889999', 'Hawaii Clinic', 'office-hawaii@example.com', 'officer', NULL, 'Hawaii Clinic', 'Pacific/Honolulu'),
-  ('2b3c4d5e-6666-4777-8888-999900001111', 'Nurse Reviewer', 'reviewer-nurse@example.com', 'reviewer', NULL, NULL, NULL),
-  ('3c4d5e6f-7777-4888-8999-000011112222', 'Physician Reviewer', 'reviewer-physician@example.com', 'reviewer', NULL, NULL, NULL),
-  ('55555555-5555-4555-8555-555555555555', NULL, 'member@example.com', 'member', '6b9f1c2a-1111-4222-8333-444455556666', NULL, NULL);
-
-INSERT INTO app.patients (doctor_id, doctor_name, patient_ids) VALUES
-  ('1a2b3c4d-5555-4666-8777-888899990000', 'Maine Orthopedics', ARRAY['6b9f1c2a-1111-4222-8333-444455556666', '7c0e2d3b-2222-4333-8444-555566667777']::uuid[]),
-  ('8d7c6b5a-4444-4555-8666-777788889999', 'Hawaii Clinic', ARRAY[]::uuid[]),
-  ('2b3c4d5e-6666-4777-8888-999900001111', 'Nurse Reviewer', ARRAY[]::uuid[]),
-  ('3c4d5e6f-7777-4888-8999-000011112222', 'Physician Reviewer', ARRAY['7c0e2d3b-2222-4333-8444-555566667777']::uuid[]);
+INSERT INTO app.patients (doctor_id, patient_ids) VALUES
+  ('1a2b3c4d-5555-4666-8777-888899990000', ARRAY['6b9f1c2a-1111-4222-8333-444455556666', '7c0e2d3b-2222-4333-8444-555566667777']::uuid[]),
+  ('8d7c6b5a-4444-4555-8666-777788889999', ARRAY[]::uuid[]),
+  ('2b3c4d5e-6666-4777-8888-999900001111', ARRAY[]::uuid[]),
+  ('3c4d5e6f-7777-4888-8999-000011112222', ARRAY['7c0e2d3b-2222-4333-8444-555566667777']::uuid[]);
 
 SELECT pg_temp.assert_ok('pending request and its submitted step commit together', ARRAY[
   $$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, requester_notes, approval_status, idempotency_key
     ) VALUES (
       '9c0d1e2f-3333-4444-8555-666677778888',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"pending","denial_reason":null},
         {"line_number":2,"code":"72148","code_system":"cpt","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
       'M54.5', '2026-12-01', 'Low back pain, conservative care completed.', 'pending',
@@ -116,13 +116,12 @@ SELECT pg_temp.assert_ok('pending request and its submitted step commit together
 
 SELECT pg_temp.assert_ok('two requests without an idempotency key are both stored', ARRAY[
   $$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status
     ) VALUES (
       'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
       'M54.5', '2026-12-01', 'pending'
     )$$,
@@ -131,13 +130,12 @@ SELECT pg_temp.assert_ok('two requests without an idempotency key are both store
       '[{"action":"submitted","actor_kind":"user","actor_user_id":"1a2b3c4d-5555-4666-8777-888899990000","at":"2026-11-25T18:00:00Z","assigned_to":null,"outcome":null}]'::jsonb
     )$$,
   $$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status
     ) VALUES (
       'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[{"line_number":1,"code":"99213","code_system":"cpt","units":30,"decision":"pending","denial_reason":null}]'::jsonb,
       'M54.5', '2026-12-02', 'pending'
     )$$,
@@ -150,13 +148,12 @@ SELECT pg_temp.assert_ok('two requests without an idempotency key are both store
 SELECT pg_temp.assert_fails(
   'the same idempotency key cannot file a second request for one officer',
   ARRAY[$$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status, idempotency_key
     ) VALUES (
       'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
       'M54.5', '2026-12-03', 'pending', '8f1c2d3e-4a5b-4678-9c0d-1e2f3a4b5c6d'
     )$$],
@@ -166,13 +163,12 @@ SELECT pg_temp.assert_fails(
 
 SELECT pg_temp.assert_ok('another officer may reuse an idempotency key', ARRAY[
   $$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status, idempotency_key
     ) VALUES (
       'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '8d7c6b5a-4444-4555-8666-777788889999',
-      'Hawaii Clinic', 'Pacific/Honolulu',
       '[{"line_number":1,"code":"A0428","code_system":"hcpcs","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
       'M54.5', '2026-12-01', 'pending', '8f1c2d3e-4a5b-4678-9c0d-1e2f3a4b5c6d'
     )$$,
@@ -185,13 +181,12 @@ SELECT pg_temp.assert_ok('another officer may reuse an idempotency key', ARRAY[
 SELECT pg_temp.assert_fails(
   'approved, denied, or partial requires the reviewer and the timestamp',
   ARRAY[$$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status
     ) VALUES (
       'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"approved","denial_reason":null}]'::jsonb,
       'M54.5', '2026-12-01', 'approved'
     )$$],
@@ -202,13 +197,12 @@ SELECT pg_temp.assert_fails(
 SELECT pg_temp.assert_fails(
   'every line has to agree with the request status',
   ARRAY[$$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status, last_reviewed_by, last_reviewed_at
     ) VALUES (
       'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
       'M54.5', '2026-12-01', 'approved',
       '2b3c4d5e-6666-4777-8888-999900001111', '2026-11-25T18:20:00Z'
@@ -220,13 +214,12 @@ SELECT pg_temp.assert_fails(
 SELECT pg_temp.assert_fails(
   'a denied line requires a reason',
   ARRAY[$$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status, last_reviewed_by, last_reviewed_at
     ) VALUES (
       'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb3',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"denied","denial_reason":null}]'::jsonb,
       'M54.5', '2026-12-01', 'denied',
       '2b3c4d5e-6666-4777-8888-999900001111', '2026-11-25T18:20:00Z'
@@ -238,13 +231,12 @@ SELECT pg_temp.assert_fails(
 SELECT pg_temp.assert_fails(
   'units above 30 are not stored',
   ARRAY[$$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status
     ) VALUES (
       'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb4',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[{"line_number":1,"code":"99213","code_system":"cpt","units":31,"decision":"pending","denial_reason":null}]'::jsonb,
       'M54.5', '2026-12-01', 'pending'
     )$$],
@@ -255,13 +247,12 @@ SELECT pg_temp.assert_fails(
 SELECT pg_temp.assert_fails(
   'a request cannot commit without its workflow row',
   ARRAY[$$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status
     ) VALUES (
       'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb5',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
       'M54.5', '2026-12-01', 'pending'
     )$$],
@@ -273,14 +264,13 @@ SELECT pg_temp.assert_fails(
   'the requester is an officer',
   ARRAY[
     $$INSERT INTO app.requests (
-        id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+        id, patient_id, requester_id, procedures, diagnosis,
         date_of_service, approval_status
       ) VALUES (
         'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb6',
         '6b9f1c2a-1111-4222-8333-444455556666',
         '2b3c4d5e-6666-4777-8888-999900001111',
-        'Maine Orthopedics', 'America/New_York',
-        '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
+          '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
         'M54.5', '2026-12-01', 'pending'
       )$$,
     $$INSERT INTO app.request_workflows (request_id, steps) VALUES (
@@ -294,13 +284,12 @@ SELECT pg_temp.assert_fails(
 
 SELECT pg_temp.assert_ok('a partial decision records the reviewer on the row and the decided step', ARRAY[
   $$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status, last_reviewed_by, last_reviewed_at
     ) VALUES (
       'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa6',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"approved","denial_reason":null},
         {"line_number":2,"code":"72148","code_system":"cpt","units":1,"decision":"denied","denial_reason":"Imaging is not indicated for this diagnosis."}]'::jsonb,
       'M54.5', '2026-12-01', 'partial',
@@ -320,14 +309,13 @@ SELECT pg_temp.assert_fails(
   'the decided step names the same reviewer as the request',
   ARRAY[
     $$INSERT INTO app.requests (
-        id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+        id, patient_id, requester_id, procedures, diagnosis,
         date_of_service, approval_status, last_reviewed_by, last_reviewed_at
       ) VALUES (
         'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb7',
         '6b9f1c2a-1111-4222-8333-444455556666',
         '1a2b3c4d-5555-4666-8777-888899990000',
-        'Maine Orthopedics', 'America/New_York',
-        '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"approved","denial_reason":null}]'::jsonb,
+          '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"approved","denial_reason":null}]'::jsonb,
         'M54.5', '2026-12-01', 'approved',
         '2b3c4d5e-6666-4777-8888-999900001111', '2026-11-25T18:20:00Z'
       )$$,
@@ -346,13 +334,12 @@ SELECT pg_temp.assert_fails(
 
 SELECT pg_temp.assert_ok('expiry keeps the lines pending and appends a system step', ARRAY[
   $$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status
     ) VALUES (
       'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa7',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
       'M54.5', '2026-11-01', 'expired'
     )$$,
@@ -369,14 +356,13 @@ SELECT pg_temp.assert_fails(
   'an expired request needs the system step',
   ARRAY[
     $$INSERT INTO app.requests (
-        id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+        id, patient_id, requester_id, procedures, diagnosis,
         date_of_service, approval_status
       ) VALUES (
         'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb8',
         '6b9f1c2a-1111-4222-8333-444455556666',
         '1a2b3c4d-5555-4666-8777-888899990000',
-        'Maine Orthopedics', 'America/New_York',
-        '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
+          '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
         'M54.5', '2026-11-01', 'expired'
       )$$,
     $$INSERT INTO app.request_workflows (request_id, steps) VALUES (
@@ -458,7 +444,7 @@ SELECT pg_temp.assert_fails(
 );
 
 SELECT pg_temp.assert_fails(
-  'a member account is the only one with a patient, and an officer needs a practice and timezone',
+  'only an officer has a practice and a timezone',
   ARRAY[$$INSERT INTO app.users (email, user_type, practice_name) VALUES ('mixed@example.com', 'member', 'Some Practice')$$],
   '23514',
   'users_type_fields'
@@ -481,8 +467,8 @@ SELECT pg_temp.assert_fails(
 
 SELECT pg_temp.assert_fails(
   'members and admins have no patient list',
-  ARRAY[$$INSERT INTO app.patients (doctor_id, doctor_name, patient_ids)
-    VALUES ('4d5e6f70-8888-4999-8aaa-111122223333', 'Operations Admin', ARRAY[]::uuid[])$$],
+  ARRAY[$$INSERT INTO app.patients (doctor_id, patient_ids)
+    VALUES ('4d5e6f70-8888-4999-8aaa-111122223333', ARRAY[]::uuid[])$$],
   '23514',
   'patients_user_type'
 );
@@ -498,23 +484,48 @@ SELECT pg_temp.assert_fails(
 
 SELECT pg_temp.assert_fails(
   'coverage cannot end before it starts',
-  ARRAY[$$INSERT INTO app.patient_health_coverage (
-      patient_name, health_plan_name, health_plan_id, coverage_start, coverage_end
-    ) VALUES ('Casey Quinn', 'Oxbridge PPO', 'OXB-1999', '2026-02-01', '2026-01-01')$$],
+  ARRAY[
+    $$INSERT INTO app.users (id, name, email, user_type)
+      VALUES ('9e2a4f5d-4444-4555-8666-777788889999', 'Dana Ortiz', 'dana@example.com', 'member')$$,
+    $$INSERT INTO app.patient_health_coverage (
+      patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end
+    ) VALUES (
+      '9e2a4f5d-4444-4555-8666-777788889999', 'Oxbridge PPO', 'OXB-1999', '2026-02-01', '2026-01-01'
+    )$$
+  ],
   '23514',
   'coverage_dates'
 );
 
 SELECT pg_temp.assert_fails(
+  'coverage belongs to a member',
+  ARRAY[$$INSERT INTO app.patient_health_coverage (
+      patient_id, health_plan_name, health_plan_id, coverage_start
+    ) VALUES (
+      '1a2b3c4d-5555-4666-8777-888899990000', 'Oxbridge PPO', 'OXB-9001', '2020-01-01'
+    )$$],
+  '23514',
+  'coverage_member'
+);
+
+SELECT pg_temp.assert_fails(
+  'a member with coverage stays a member',
+  ARRAY[$$UPDATE app.users
+      SET user_type = 'officer', practice_name = 'Alex Practice', timezone = 'America/New_York'
+    WHERE id = '6b9f1c2a-1111-4222-8333-444455556666'$$],
+  '23514',
+  'coverage_member'
+);
+
+SELECT pg_temp.assert_fails(
   'diagnosis is an ICD-10 shape',
   ARRAY[$$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status
     ) VALUES (
       'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb9',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
       'low back pain', '2026-12-01', 'pending'
     )$$],
@@ -571,13 +582,12 @@ SELECT pg_temp.assert_fails(
 
 SELECT pg_temp.assert_ok('milo can store a request', ARRAY[
   $$INSERT INTO app.requests (
-      id, patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      id, patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status
     ) VALUES (
       'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa8',
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
       'M54.5', '2026-12-04', 'pending'
     )$$,
@@ -593,12 +603,11 @@ SET ROLE apollo_svc;
 SELECT pg_temp.assert_fails(
   'apollo cannot store authorization requests',
   ARRAY[$$INSERT INTO app.requests (
-      patient_id, requester_id, practice_name, timezone, procedures, diagnosis,
+      patient_id, requester_id, procedures, diagnosis,
       date_of_service, approval_status
     ) VALUES (
       '6b9f1c2a-1111-4222-8333-444455556666',
       '1a2b3c4d-5555-4666-8777-888899990000',
-      'Maine Orthopedics', 'America/New_York',
       '[]'::jsonb, 'M54.5', '2026-12-01', 'pending'
     )$$],
   '42501',

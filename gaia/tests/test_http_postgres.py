@@ -242,7 +242,6 @@ class HttpPostgresTest(unittest.TestCase):
         self.assertEqual(inserted["id"], _ADMIN)
         self.assertEqual(inserted["email"], "admin@example.com")
         self.assertEqual(inserted["user_type"], "admin")
-        self.assertIsNone(inserted["patient_id"])
         self.assertIsNone(inserted["token_hash"])
         self.assertRegex(inserted["created_at"], _WHEN)
 
@@ -298,7 +297,6 @@ class HttpPostgresTest(unittest.TestCase):
                 "rows": [
                     {
                         "doctor_id": _VERMONT,
-                        "doctor_name": "Vermont Clinic",
                         "patient_ids": [],
                     }
                 ],
@@ -308,7 +306,7 @@ class HttpPostgresTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(
             body["rows"],
-            [{"doctor_id": _VERMONT, "doctor_name": "Vermont Clinic", "patient_ids": []}],
+            [{"doctor_id": _VERMONT, "patient_ids": []}],
         )
 
         updated, count = self._post(
@@ -464,7 +462,6 @@ class HttpPostgresTest(unittest.TestCase):
                 "rows": [
                     {
                         "doctor_id": _DEPARTED,
-                        "doctor_name": "Departed Office",
                         "patient_ids": [],
                     }
                 ],
