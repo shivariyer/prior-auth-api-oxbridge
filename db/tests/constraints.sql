@@ -86,8 +86,8 @@ INSERT INTO app.users (id, name, email, user_type, practice_name, timezone) VALU
 INSERT INTO app.patient_health_coverage (
   patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end
 ) VALUES
-  ('6b9f1c2a-1111-4222-8333-444455556666', 'Oxbridge PPO', 'OXB-1001', '2020-01-01', NULL),
-  ('7c0e2d3b-2222-4333-8444-555566667777', 'Oxbridge PPO', 'OXB-1002', '2020-01-01', NULL);
+  ('6b9f1c2a-1111-4222-8333-444455556666', 'Oxbridge PPO', 'OXB-1001', '2020-01-01', '2028-12-31'),
+  ('7c0e2d3b-2222-4333-8444-555566667777', 'Oxbridge PPO', 'OXB-1002', '2020-01-01', '2028-12-31');
 
 INSERT INTO app.patients (doctor_id, patient_ids) VALUES
   ('1a2b3c4d-5555-4666-8777-888899990000', ARRAY['6b9f1c2a-1111-4222-8333-444455556666', '7c0e2d3b-2222-4333-8444-555566667777']::uuid[]),
@@ -431,21 +431,21 @@ SELECT pg_temp.assert_fails(
 
 SELECT pg_temp.assert_fails(
   'an account email is stored trimmed and lowercased',
-  ARRAY[$$INSERT INTO app.users (email) VALUES (' Ada@Example.com ')$$],
+  ARRAY[$$INSERT INTO app.users (name, email, user_type) VALUES ('Ada Lovelace', ' Ada@Example.com ', 'member')$$],
   '23514',
   'users_email_canonical'
 );
 
 SELECT pg_temp.assert_fails(
   'email identifies one account',
-  ARRAY[$$INSERT INTO app.users (email) VALUES ('admin@example.com')$$],
+  ARRAY[$$INSERT INTO app.users (name, email, user_type) VALUES ('Duplicate', 'admin@example.com', 'admin')$$],
   '23505',
   'users_email_unique'
 );
 
 SELECT pg_temp.assert_fails(
   'only an officer has a practice and a timezone',
-  ARRAY[$$INSERT INTO app.users (email, user_type, practice_name) VALUES ('mixed@example.com', 'member', 'Some Practice')$$],
+  ARRAY[$$INSERT INTO app.users (name, email, user_type, practice_name) VALUES ('Mixed', 'mixed@example.com', 'member', 'Some Practice')$$],
   '23514',
   'users_type_fields'
 );
@@ -483,6 +483,21 @@ SELECT pg_temp.assert_fails(
 );
 
 SELECT pg_temp.assert_fails(
+  'coverage end is required',
+  ARRAY[
+    $$INSERT INTO app.users (id, name, email, user_type)
+      VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa41', 'End Required', 'end-required@example.com', 'member')$$,
+    $$INSERT INTO app.patient_health_coverage (
+      patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end
+    ) VALUES (
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa41', 'Oxbridge PPO', 'OXB-1041', '2020-01-01', NULL
+    )$$
+  ],
+  '23502',
+  NULL
+);
+
+SELECT pg_temp.assert_fails(
   'coverage cannot end before it starts',
   ARRAY[
     $$INSERT INTO app.users (id, name, email, user_type)
@@ -500,12 +515,51 @@ SELECT pg_temp.assert_fails(
 SELECT pg_temp.assert_fails(
   'coverage belongs to a member',
   ARRAY[$$INSERT INTO app.patient_health_coverage (
-      patient_id, health_plan_name, health_plan_id, coverage_start
+      patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end
     ) VALUES (
-      '1a2b3c4d-5555-4666-8777-888899990000', 'Oxbridge PPO', 'OXB-9001', '2020-01-01'
+      '1a2b3c4d-5555-4666-8777-888899990000', 'Oxbridge PPO', 'OXB-9001', '2020-01-01', '2028-12-31'
     )$$],
   '23514',
   'coverage_member'
+);
+
+SELECT pg_temp.assert_ok('coverage can be removed while a request names the member', ARRAY[
+  $$INSERT INTO app.users (id, name, email, user_type)
+    VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa43', 'Request Member', 'request-member@example.com', 'member')$$,
+  $$INSERT INTO app.patient_health_coverage (
+      patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end
+    ) VALUES (
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa43', 'Oxbridge PPO', 'OXB-1043', '2020-01-01', '2028-12-31'
+    )$$,
+  $$INSERT INTO app.requests (
+      id, patient_id, requester_id, procedures, diagnosis,
+      date_of_service, approval_status
+    ) VALUES (
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa44',
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa43',
+      '1a2b3c4d-5555-4666-8777-888899990000',
+      '[{"line_number":1,"code":"99213","code_system":"cpt","units":1,"decision":"pending","denial_reason":null}]'::jsonb,
+      'M54.5', '2026-12-01', 'pending'
+    )$$,
+  $$INSERT INTO app.request_workflows (request_id, steps) VALUES (
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa44',
+      '[{"action":"submitted","actor_kind":"user","actor_user_id":"1a2b3c4d-5555-4666-8777-888899990000","at":"2026-11-25T18:00:00Z","assigned_to":null,"outcome":null}]'::jsonb
+    )$$,
+  $$DELETE FROM app.patient_health_coverage WHERE patient_id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa43'$$
+]);
+
+SELECT pg_temp.assert_fails(
+  'an account named by a request stays',
+  ARRAY[$$DELETE FROM app.users WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa43'$$],
+  '23503',
+  'requests_patient_id_fkey'
+);
+
+SELECT pg_temp.assert_fails(
+  'an account on a patient list stays',
+  ARRAY[$$DELETE FROM app.users WHERE id = '7c0e2d3b-2222-4333-8444-555566667777'$$],
+  '23514',
+  'users_on_patient_list'
 );
 
 SELECT pg_temp.assert_fails(
@@ -574,6 +628,13 @@ SELECT pg_temp.assert_fails(
 );
 
 SELECT pg_temp.assert_fails(
+  'milo cannot delete coverage',
+  ARRAY[$$DELETE FROM app.patient_health_coverage WHERE patient_id = '6b9f1c2a-1111-4222-8333-444455556666'$$],
+  '42501',
+  NULL
+);
+
+SELECT pg_temp.assert_fails(
   'milo cannot delete a request',
   ARRAY[$$DELETE FROM app.requests WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2'$$],
   '42501',
@@ -614,8 +675,22 @@ SELECT pg_temp.assert_fails(
   NULL
 );
 
+SELECT pg_temp.assert_fails(
+  'a name cannot be blank',
+  ARRAY[$$INSERT INTO app.users (name, email, user_type) VALUES ('  ', 'blank-name@example.com', 'member')$$],
+  '23514',
+  'users_name_present'
+);
+
+SELECT pg_temp.assert_fails(
+  'a user type cannot be blank',
+  ARRAY[$$INSERT INTO app.users (name, email, user_type) VALUES ('No Type', 'no-type@example.com', '   ')$$],
+  '23514',
+  'users_user_type_present'
+);
+
 SELECT pg_temp.assert_ok('apollo can create an account', ARRAY[
-  $$INSERT INTO app.users (email) VALUES ('ada@example.com')$$
+  $$INSERT INTO app.users (name, email, user_type) VALUES ('Ada Lovelace', 'ada@example.com', 'member')$$
 ]);
 
 SELECT pg_temp.assert_ok('apollo can delete an account that has left', ARRAY[
@@ -624,6 +699,21 @@ SELECT pg_temp.assert_ok('apollo can delete an account that has left', ARRAY[
 
 SELECT pg_temp.assert_ok('apollo can remove a treating list when a role changes', ARRAY[
   $$DELETE FROM app.patients WHERE doctor_id = '8d7c6b5a-4444-4555-8666-777788889999'$$
+]);
+
+SELECT pg_temp.assert_ok('apollo can record coverage', ARRAY[
+  $$INSERT INTO app.users (id, name, email, user_type)
+    VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa42', 'Covered Member', 'covered@example.com', 'member')$$,
+  $$INSERT INTO app.patient_health_coverage (
+      patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end
+    ) VALUES (
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa42', 'Oxbridge PPO', 'OXB-1042', '2020-01-01', '2028-12-31'
+    )$$
+]);
+
+SELECT pg_temp.assert_ok('apollo can remove coverage and the account', ARRAY[
+  $$DELETE FROM app.patient_health_coverage WHERE patient_id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa42'$$,
+  $$DELETE FROM app.users WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa42'$$
 ]);
 
 RESET ROLE;

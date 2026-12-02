@@ -118,7 +118,7 @@ _GRANTS: dict[tuple[str, str], tuple[frozenset[str], frozenset[str]]] = {
     (APOLLO, "permissions"): (_ALL["permissions"], _ALL["permissions"]),
     (APOLLO, "users"): (_ALL["users"], _ALL["users"]),
     (APOLLO, "patients"): (_ALL["patients"], _ALL["patients"]),
-    (APOLLO, "patient_health_coverage"): (_ALL["patient_health_coverage"], frozenset()),
+    (APOLLO, "patient_health_coverage"): (_ALL["patient_health_coverage"], _ALL["patient_health_coverage"]),
     (MILO, "patient_health_coverage"): (_ALL["patient_health_coverage"], frozenset()),
     (MILO, "patients"): (_ALL["patients"], frozenset()),
     (MILO, "users"): (_without(_TABLES["users"], _HIDDEN_FROM_MILO), frozenset()),
@@ -144,14 +144,14 @@ def _visible(service: str, table: str, *, write: bool) -> tuple[Column, ...]:
     return tuple(column for column in _TABLES[table] if column.name in allowed)
 
 
-_DELETES = frozenset({(APOLLO, "patients"), (APOLLO, "users")})
+_DELETES = frozenset({(APOLLO, "patients"), (APOLLO, "users"), (APOLLO, "patient_health_coverage")})
 
 
 def delete_table(service: str, table: str) -> None:
     """Raise unless this service may delete rows from the table.
 
-    Apollo may delete a ``patients`` row or a ``users`` row. No service may
-    delete a request, a workflow row, a permission list, or coverage.
+    Apollo may delete a ``patients`` row, a ``users`` row, or a coverage row.
+    No service may delete a request, a workflow row, or a permission list.
     """
     if service not in (APOLLO, MILO):
         raise AllowlistError(f"unknown service {service}")

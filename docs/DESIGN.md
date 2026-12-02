@@ -14,7 +14,7 @@ Four application services run as containers on a local [kind](https://kind.sigs.
 | --- | --- | --- |
 | Prior authorization | Milo | Accept submissions, run the queue, record decisions, redact by permission, write the audit trail. |
 | UI | Propylon | Browser screens for the four groups. A client of Apollo and Milo. |
-| Identity | Apollo | Create an account, log in, log out, read and replace permissions, delete an account, and enable or disable an account. |
+| Identity | Apollo | Create an account, update its name and email, record and remove coverage, log in, log out, read and replace permissions, delete an account, and enable or disable an account. |
 | Storage | Gaia | The only service that talks to PostgreSQL. |
 
 PostgreSQL is infrastructure inside the cluster, not a fifth application.
@@ -35,7 +35,6 @@ Partners call Milo directly. Propylon is another client of that same API. Field 
 - Retroactive review of procedures that already happened, and appeals.
 - Passwords, MFA, SSO, and API keys. Email-only login is an explicit exercise shortcut and is not a production authenticator.
 - AWS deployment. Containers and configuration stay portable; this design stops at local kind.
-- Screens or APIs to edit members, practices, coverage, or treating relationships. That data is seeded.
 - Notifications when a decision is made, and reviewer workload dashboards. Assignment and audit data are shaped so those can be added later without a schema break.
 - A fifth role for auditors. Permissions are data, so a later auditor account is a grant, not a code change.
 
@@ -43,7 +42,7 @@ Partners call Milo directly. Propylon is another client of that same API. Field 
 
 The challenge README, the utilization-management note, and the service sketch we agreed on do not line up. These are the calls.
 
-1. **Login exists.** The tech lead said to fake a token and skip sign-up. We are building Apollo, the identity service that was asked for. An account is an email address. Login fails when that email is absent. There is no password. A seeded operations admin is the first account that can grant permissions.
+1. **Login exists.** The tech lead said to fake a token and skip sign-up. We are building Apollo, the identity service that was asked for. An account is an email address, a display name, and a user type. A new account is a member, unless an admin chooses another type. Login fails when that email is absent. There is no password. A seeded operations admin is the first account that can grant permissions. Two addresses that differ only by case are one address.
 2. **A UI exists.** The tech lead said screens were unnecessary. We are building Propylon. Partners still integrate from the Milo HTTP API alone.
 3. **Deploy locally, not to AWS.** The tech lead said the service should be runnable on AWS and did not need to be deployed. We deploy to kind on the local Docker engine. Nothing in the design is AWS-specific.
 4. **`denied` is the clinical status. A filing failure is only an HTTP error.** The sketch listed status values approved / pending / rejected / expired. A reviewer denial and a filing failure are different events. Offices already cannot tell those apart, which is the complaint we have to fix. Clinical status uses `denied`. A submission that breaks a filing rule returns 422 with every issue, and Milo writes nothing. The caller already has the reason.
@@ -51,7 +50,7 @@ The challenge README, the utilization-management note, and the service sketch we
 6. **`expired` means the date of service passed with no decision.** Nothing in the requirements defines it. A pending request expires when the practice-local calendar date moves past the date of service. Retro review is out of scope, so an expired request cannot be decided. An approved, denied, or partial request stays in that status; expiry does not rewrite a decision. Milo performs expiry. Clients cannot set it.
 7. **`UpdateRequest` is a command, not a status write.** A free-form "set status to approved" is how last year's audit bug happened. The operation accepts an action: `pick_up`, `reassign`, or `decide`. A body that contains a raw status is refused.
 8. **Six tables, not fifteen.** The working set is the list in [SCHEMA.md](SCHEMA.md): `users`, `permissions`, `patient_health_coverage`, `patients`, `requests`, and `request_workflows`. Procedure lines live inside the request. Coverage is keyed by the member's account id, and the member's name stays on the account. The office panel and the treating list share `patients`. The audit trail is the `steps` array on the one workflow row.
-9. **Gaia is not an open SQL connection.** `SelectRows` and `UpdateRows` stay, and the interface adds `InsertRows`, `DeleteRows`, and `ExecuteTransaction`. `DeleteRows` lets Apollo remove a `patients` row or a `users` row. Requests and workflow rows cannot be deleted. A decision and its audit event commit in one transaction. Database constraints reject an approved, denied, or partial request that has no deciding reviewer.
+9. **Gaia is not an open SQL connection.** `SelectRows` and `UpdateRows` stay, and the interface adds `InsertRows`, `DeleteRows`, and `ExecuteTransaction`. `DeleteRows` lets Apollo remove a `patients` row, a `users` row, or a coverage row. Requests and workflow rows cannot be deleted. Removing a coverage row leaves the account and any request that names that member. Deleting an account removes its coverage row in the same transaction, and only when the account delete itself succeeds. A decision and its audit event commit in one transaction. Database constraints reject an approved, denied, or partial request that has no deciding reviewer.
 10. **One account has one user type, and permissions belong to the type.** The values are `member`, `officer`, `reviewer`, and `admin`. A physician who also submits requests needs a second email. Two reviewers always have the same permissions; narrowing one person means adding a user type, not a per-user grant. A treating relationship is that reviewer's row in `patients`, and it blocks them even though their user type is only `reviewer`.
 11. **Office visibility is the whole practice.** "Offices see the requests they submitted" is read as the practice, not the individual staff account. Staff share the work.
 12. **Support reads requests that were accepted.** There is no support role. Admins read `request_workflows.steps` for a request that exists. A filing that never became a request is not in the database. The desk has the office resubmit, and the 422 lists what to fix again.
@@ -123,7 +122,7 @@ sequenceDiagram
 
 **Milo** is the deep module. Callers learn a short list of operations. Behind them sit filing rules, the queue, treating-relationship exclusions, per-line decisions, status derivation, redaction, idempotency, and the audit trail.
 
-**Apollo** answers "who is this session, and what may they do?" It does not know what an authorization request is. Other services forward the caller's bearer token to Apollo. They do not trust a user id sent by the client. A member's account id is the patient id, and that id is the key of the member's coverage row. Only an admin may delete, disable, or enable an account. Apollo checks that session before it asks Gaia to change the `users` row. Delete refuses an account named by a request or a workflow row, an account whose patient list is non-empty, and a member who still has a coverage row. An empty patient list is removed in the same transaction as the account. A disabled account keeps its row. It cannot log in, and its current session stops working, until an admin enables it.
+**Apollo** answers "who is this session, and what may they do?" It does not know what an authorization request is. Other services forward the caller's bearer token to Apollo. They do not trust a user id sent by the client. A member's account id is the patient id, and that id is the key of the member's coverage row when one exists. A new account stores a name and a user type. The type is `member` unless an admin chooses another one. The member, or an admin, records that member's coverage and can remove it without removing the account. Only an admin may delete, disable, or enable an account. Apollo checks that session before it asks Gaia to change the `users` row. Delete removes the coverage row in the same transaction as the account. The account stays when a request names it, a workflow row names it, its own patient list is non-empty, or its id is on an officer or reviewer list, and in those cases the coverage row stays too. An empty patient list is removed in the same transaction as the account. A disabled account keeps its row. It cannot log in, and its current session stops working, until an admin enables it.
 
 **Gaia** is the only SQL speaker. Its interface is select, insert, update, delete of a `patients` or `users` row, and a transaction of those. It hides SQL, the allowlist, database roles, and transactions. It does not know filing rules or permissions. That ignorance is safe only because of the walls in section 3.4.
 
@@ -167,7 +166,7 @@ PostgreSQL persistence uses a PersistentVolumeClaim. The kind cluster setup incl
 - The end-user credential is an opaque bearer token. Gaia never sees it.
 - Milo and Propylon resolve the token by calling Apollo. Permissions are read from the database on that call, so a `SetPermissions` change applies on the next request without waiting for the session to end.
 - Gaia accepts a service credential, one per calling service. The credential selects a PostgreSQL role:
-  - `apollo_svc` may write `users`, `permissions`, and `patients`, and may read `patient_health_coverage`.
+  - `apollo_svc` may write `users`, `permissions`, `patients`, and `patient_health_coverage`.
   - `milo_svc` may write `requests` and `request_workflows`, and may read `patient_health_coverage`, `patients`, and the non-secret columns of `users`.
   - The owner role, used only by the migrate job, creates objects and loads seed data.
 - A transaction uses one role for every statement in it. Apollo writes and Milo writes never share a transaction. No workflow needs them to.
@@ -216,8 +215,10 @@ Propylon is a server-rendered client. The browser sends the session cookie to Pr
 
 | Screen | Who | What it does |
 | --- | --- | --- |
-| Create account | Anonymous | Email field. Shows the success or the "already registered" error |
-| Log in | Anonymous | Email field. On success, routes by user type. An account with no type sees a page that says an admin has to grant access. A disabled account sees a page that says an admin has to enable it |
+| Create account | Anonymous, or an admin | Name and email. An admin creates the account in the form and keeps their own session. Shows the success or the "already registered" error. A signed-in caller who is not an admin is refused, and the address is not looked up |
+| Account | That account, or an admin | Changes the display name, the email, or both. The session stays |
+| Coverage | That member, or an admin | Records the member's coverage, including the last covered day, or removes that row. Removing the row leaves the account |
+| Log in | Anonymous | Email field. On success, routes by user type. A member sees My requests. A disabled account sees a page that says an admin has to enable it |
 | Log out | Any session | Calls Logout and clears the cookie |
 | My requests | Member | Lists ViewRequest results in the member projection. Each procedure shows approved, denied, or pending |
 | New submission | Officer | Form for patient, diagnosis, date of service, optional note, and procedure lines. On 422, shows every issue next to the field named. On 201, shows the new pending request |
@@ -225,7 +226,7 @@ Propylon is a server-rendered client. The browser sends the session cookie to Pr
 | Queue | Reviewer | Lists `queue=unassigned`. A request for a patient on this reviewer's list is absent. Pick up posts `pick_up` |
 | My assignments | Reviewer | Lists `assigned_to=me`. The decision form has one control per line and a reason box that is required when the line is denied. Submit posts `decide` once |
 | All requests | Admin | Lists every status. Opening one is a ViewRequest and includes the audit trail. The reassign control posts `reassign` |
-| Accounts | Admin | Sets user type, and for an officer the practice name, timezone, and member list. For a reviewer, the member list is who they treat. A member's account id is the patient id. Deletes an account that no request or workflow row names, whose patient list is empty, and, for a member, who has no coverage row. Disables and enables an account. A disabled account keeps its row and cannot log in until it is enabled |
+| Accounts | Admin | Creates an account. Sets user type, and for an officer the practice name, timezone, and member list. For a reviewer, the member list is who they treat. A member's account id is the patient id. Changes a name or email. Records or removes a member's coverage. Deletes an account that no request or workflow row names, whose own patient list is empty, and whose id is on nobody's list. That delete also removes the coverage row. A refused delete leaves the account and the coverage row. Disables and enables an account. A disabled account keeps its row and cannot log in until it is enabled |
 
 ### Partners
 
@@ -253,10 +254,10 @@ Synthetic. Enough to exercise every rule from Propylon without hand-written SQL.
 
 Each member has one `patient_health_coverage` row whose `patient_id` is that account's id. The member's name is `users.name`.
 
-- Patient A, coverage open-ended. The happy path for Maine.
-- Patient B, coverage open-ended, on the Maine list. The physician reviewer does not see this patient's requests and cannot be reassigned onto them. The nurse can pick them up.
-- Patient C, on the Hawaii list, `coverage_end` already past. Used to show `coverage_inactive`.
-- Patient D, covered, and in nobody's `patients` row. Used to show `patient_not_linked`. The account id is printed in the seed output for the demo.
+- Patient A, covered through 2028-12-31. The happy path for Maine.
+- Patient B, covered through 2028-12-31, on the Maine list. The physician reviewer does not see this patient's requests and cannot be reassigned onto them. The nurse can pick them up.
+- Patient C, on the Hawaii list, `coverage_end` 2024-12-31. Used to show `coverage_inactive`.
+- Patient D, covered through 2028-12-31, and in nobody's `patients` row. Used to show `patient_not_linked`. The account id is printed in the seed output for the demo.
 
 `permissions` is seeded with the four lists from section 4. No requests are seeded. The queue starts empty so a walkthrough is the real workflow.
 

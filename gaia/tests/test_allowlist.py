@@ -8,6 +8,7 @@ from gaia.allowlist import (
     AllowlistError,
     ColumnType,
     columns,
+    delete_table,
     primary_key,
     read_columns,
     tables,
@@ -21,7 +22,7 @@ def names(service: str, table: str, *, write: bool = False) -> tuple[str, ...]:
 
 
 class AllowlistTest(unittest.TestCase):
-    def test_apollo_writes_accounts_and_only_reads_coverage(self) -> None:
+    def test_apollo_writes_accounts_and_coverage(self) -> None:
         self.assertEqual(names(APOLLO, "users", write=True), names(APOLLO, "users"))
         self.assertIn("token_hash", names(APOLLO, "users"))
         self.assertIn("token_expires_at", names(APOLLO, "users"))
@@ -36,7 +37,7 @@ class AllowlistTest(unittest.TestCase):
             ("doctor_id", "patient_ids"),
         )
         self.assertEqual(
-            names(APOLLO, "patient_health_coverage"),
+            names(APOLLO, "patient_health_coverage", write=True),
             (
                 "patient_id",
                 "health_plan_name",
@@ -46,8 +47,9 @@ class AllowlistTest(unittest.TestCase):
                 "coverage_list",
             ),
         )
+        delete_table(APOLLO, "patient_health_coverage")
         with self.assertRaises(AllowlistError):
-            write_columns(APOLLO, "patient_health_coverage")
+            delete_table(MILO, "patient_health_coverage")
 
     def test_apollo_cannot_use_authorization_tables(self) -> None:
         for table in ("requests", "request_workflows"):

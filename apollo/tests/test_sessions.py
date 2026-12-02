@@ -415,6 +415,19 @@ class LogoutTest(unittest.TestCase):
         self.assertEqual(missing, 401)
         self.assertEqual(missing_body["error"]["code"], "session_invalid")
 
+        unknown_gaia = _Directory(_officer(), [], [])
+        unknown, unknown_body = _call(
+            self._app(unknown_gaia),
+            "DELETE",
+            "/v1/sessions/current",
+            authorization="Bearer unknown-token",
+        )
+        self.assertEqual(unknown, 401)
+        self.assertEqual(unknown_body["error"]["code"], "session_invalid")
+        self.assertEqual(len(unknown_gaia.calls), 1)
+        self.assertNotIn("update", json.dumps(unknown_gaia.calls))
+        self.assertNotIn("unknown-token", json.dumps(unknown_gaia.calls))
+
         disabled_user = _officer()
         disabled_user["disabled_at"] = "2026-11-25T17:00:00Z"
         disabled_user["session_revoked_at"] = "2026-11-25T17:00:00Z"

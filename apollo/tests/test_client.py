@@ -36,22 +36,51 @@ class ClientTest(unittest.TestCase):
             seen.append((request, timeout))
             if request.full_url.endswith("/healthz"):
                 return _Response(200, {"ok": True})
-            return _Response(201, {"user_id": "user-1", "email": "ada@example.com"})
+            return _Response(
+                201,
+                {"user_id": "user-1", "name": "Ada Lovelace", "email": "ada@example.com", "user_type": "member"},
+            )
 
         client = ApolloClient("http://apollo:8081/", opener)
         self.assertEqual(client.health(), {"ok": True})
-        created = client.create_account(ADDRESS)
-        self.assertEqual(created, {"user_id": "user-1", "email": "ada@example.com"})
+        created = client.create_account("Ada Lovelace", ADDRESS)
+        self.assertEqual(created["user_id"], "user-1")
         self.assertEqual(client.base_url, "http://apollo:8081")
         health, create = [request for request, _timeout in seen]
         self.assertEqual(health.full_url, "http://apollo:8081/healthz")
         self.assertIsNone(health.data)
         self.assertIsNone(health.get_header("Authorization"))
         self.assertEqual(create.full_url, "http://apollo:8081/v1/accounts")
-        self.assertEqual(json.loads(create.data.decode()), {"email": ADDRESS})
+        self.assertEqual(json.loads(create.data.decode()), {"name": "Ada Lovelace", "email": ADDRESS})
         self.assertEqual(create.get_header("Content-type"), "application/json")
         self.assertIsNone(create.get_header("Authorization"))
         self.assertEqual([timeout for _request, timeout in seen], [30, 30])
+
+        def officer_opener(request: Any, timeout: int = 30) -> _Response:
+            seen.append((request, timeout))
+            return _Response(201, {"user_id": "user-2", "name": "Vermont Clinic", "email": "vermont@example.com", "user_type": "officer"})
+
+        officer = ApolloClient("http://apollo:8081", officer_opener).create_account(
+            "Vermont Clinic",
+            "vermont@example.com",
+            "example-admin-token",
+            user_type="officer",
+            practice_name="Vermont Clinic",
+            timezone="America/New_York",
+        )
+        self.assertEqual(officer["user_type"], "officer")
+        posted = seen[-1][0]
+        self.assertEqual(
+            json.loads(posted.data.decode()),
+            {
+                "name": "Vermont Clinic",
+                "email": "vermont@example.com",
+                "user_type": "officer",
+                "practice_name": "Vermont Clinic",
+                "timezone": "America/New_York",
+            },
+        )
+        self.assertEqual(posted.get_header("Authorization"), "Bearer example-admin-token")
 
         def login_opener(request: Any, timeout: int = 30) -> _Response:
             seen.append((request, timeout))
@@ -143,6 +172,51 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(seen[0].get_header("Authorization"), "Bearer example-admin-token")
         self.assertIsNone(seen[0].data)
 
+    def test_update_and_coverage_send_the_account_and_the_bearer_token(self) -> None:
+        seen: list[Any] = []
+        user_id = "5e6f7081-9999-4aaa-8bbb-222233334444"
+
+        class _Empty:
+            def read(self) -> bytes:
+                return b""
+
+            def __enter__(self) -> _Empty:
+                return self
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+        def opener(request: Any, timeout: int = 30) -> _Response | _Empty:
+            seen.append(request)
+            if request.get_method() == "DELETE":
+                return _Empty()
+            if request.get_method() == "PATCH":
+                return _Response(200, {"user_id": user_id, "name": "Ada Byron", "email": "ada@example.com"})
+            return _Response(200, {"patient_id": user_id, "health_plan_id": "OXB-1005"})
+
+        client = ApolloClient("http://apollo:8081", opener)
+        updated = client.update_account("example-session-token", user_id, name="Ada Byron", email=ADDRESS)
+        covered = client.set_coverage(
+            "example-session-token",
+            user_id,
+            {
+                "health_plan_name": "Oxbridge PPO",
+                "health_plan_id": "OXB-1005",
+                "coverage_start": "2026-01-01",
+                "coverage_end": "2028-12-31",
+            },
+        )
+        self.assertIsNone(client.delete_coverage("example-session-token", user_id))
+        self.assertEqual(updated["name"], "Ada Byron")
+        self.assertEqual(covered["health_plan_id"], "OXB-1005")
+        self.assertEqual(seen[0].get_method(), "PATCH")
+        self.assertEqual(json.loads(seen[0].data.decode()), {"name": "Ada Byron", "email": ADDRESS})
+        self.assertEqual(seen[1].get_method(), "PUT")
+        self.assertEqual(seen[1].full_url, f"http://apollo:8081/v1/accounts/{user_id}/coverage")
+        self.assertEqual(seen[2].get_method(), "DELETE")
+        self.assertIsNone(seen[2].data)
+        self.assertEqual(seen[0].get_header("Authorization"), "Bearer example-session-token")
+
     def test_a_refusal_keeps_the_status_and_code(self) -> None:
         def opener(request: Any, timeout: int = 30) -> _Response:
             raise urllib.error.HTTPError(
@@ -164,7 +238,7 @@ class ClientTest(unittest.TestCase):
             )
 
         with self.assertRaises(ApolloError) as caught:
-            ApolloClient("http://apollo:8081", opener).create_account(ADDRESS)
+            ApolloClient("http://apollo:8081", opener).create_account("Ada Lovelace", ADDRESS)
         error = caught.exception
         self.assertEqual(error.status, 409)
         self.assertEqual(error.code, "email_already_registered")
@@ -192,7 +266,7 @@ class ClientTest(unittest.TestCase):
             raise urllib.error.URLError("connection refused")
 
         with self.assertRaises(ApolloError) as caught:
-            ApolloClient("http://apollo:8081", down).create_account(ADDRESS)
+            ApolloClient("http://apollo:8081", down).create_account("Ada Lovelace", ADDRESS)
         self.assertEqual((caught.exception.status, caught.exception.code), (0, "unavailable"))
         self.assertNotIn(ADDRESS, caught.exception.message)
         self.assertIsNone(caught.exception.__cause__)

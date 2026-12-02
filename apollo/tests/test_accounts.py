@@ -1,4 +1,4 @@
-"""CreateAccount trims the email and inserts a user with no type and no links."""
+"""CreateAccount stores a member. UpdateAccount, coverage, and delete follow the same session rules."""
 
 from __future__ import annotations
 
@@ -40,8 +40,8 @@ def _row(**extra: Any) -> dict[str, Any]:
     row = {
         "id": USER_ID,
         "email": STORED,
-        "name": None,
-        "user_type": None,
+        "name": "Ada Lovelace",
+        "user_type": "member",
         "practice_name": None,
         "timezone": None,
         "token_hash": None,
@@ -118,9 +118,12 @@ class CreateAccountTest(unittest.TestCase):
         self.assertEqual(self.messages, ["GET /healthz 200"])
 
     def test_an_account_is_created_without_a_session(self) -> None:
-        status, body = _call(self.app, "POST", "/v1/accounts", {"email": ADDRESS}, token="end-user-token")
+        status, body = _call(self.app, "POST", "/v1/accounts", {"name": " Ada Lovelace ", "email": ADDRESS})
         self.assertEqual(status, 201)
-        self.assertEqual(body, {"user_id": USER_ID, "email": STORED})
+        self.assertEqual(
+            body,
+            {"user_id": USER_ID, "name": "Ada Lovelace", "email": STORED, "user_type": "member"},
+        )
         self.assertEqual(
             self.gaia.calls,
             [
@@ -129,8 +132,8 @@ class CreateAccountTest(unittest.TestCase):
                     "rows": [
                         {
                             "email": STORED,
-                            "name": None,
-                            "user_type": None,
+                            "name": "Ada Lovelace",
+                            "user_type": "member",
                             "practice_name": None,
                             "timezone": None,
                         }
@@ -140,37 +143,52 @@ class CreateAccountTest(unittest.TestCase):
         )
         self.assertEqual(self.messages, ["POST /v1/accounts 201"])
         self.assertNotIn(STORED, self.messages[0])
-        self.assertNotIn("end-user-token", self.messages[0])
+        self.assertNotIn("Ada Lovelace", self.messages[0])
 
     def test_a_bad_email_is_refused_before_gaia(self) -> None:
-        cases = (
-            {},
-            {"email": "  "},
-            {"email": "ada"},
-            {"email": "ada@example"},
-            {"email": "Ada @example.com"},
-            {"email": 1},
-            {"email": None},
-            [],
-        )
-        for body in cases:
+        named = {"name": "Ada Lovelace"}
+        for body in (
+            {**named, "email": "  "},
+            {**named, "email": "ada"},
+            {**named, "email": "ada@example"},
+            {**named, "email": "Ada @example.com"},
+            {**named, "email": 1},
+            {**named, "email": None},
+        ):
             with self.subTest(body=body):
                 status, response = _call(self.app, "POST", "/v1/accounts", body)
                 self.assertEqual(status, 400)
                 self.assertEqual(response["error"]["code"], "invalid_email")
                 self.assertEqual(response["error"]["issues"], [])
+        for body in ({}, {"email": STORED}, {"name": "  "}, {"name": 1}):
+            with self.subTest(body=body):
+                status, response = _call(self.app, "POST", "/v1/accounts", body)
+                self.assertEqual(status, 400)
+                self.assertEqual(response["error"]["code"], "invalid_name")
+        shape, shape_body = _call(self.app, "POST", "/v1/accounts", [])
+        self.assertEqual(shape, 400)
+        self.assertEqual(shape_body["error"]["code"], "invalid_account")
         self.assertEqual(self.gaia.calls, [])
 
         extra, extra_body = _call(
             self.app,
             "POST",
             "/v1/accounts",
-            {"email": STORED, "user_type": "admin", "name": "Secret Name"},
+            {"email": STORED, "name": "Ada Lovelace", "note": "Secret Name"},
         )
         self.assertEqual(extra, 400)
-        self.assertEqual(extra_body["error"]["message"], "unexpected field name")
+        self.assertEqual(extra_body["error"]["code"], "invalid_account")
+        self.assertEqual(extra_body["error"]["message"], "unexpected field note")
         self.assertNotIn("Secret Name", json.dumps(extra_body))
-        self.assertNotIn("admin", json.dumps(extra_body))
+        typed, typed_body = _call(
+            self.app,
+            "POST",
+            "/v1/accounts",
+            {"name": "Ada Lovelace", "email": STORED, "user_type": "admin"},
+        )
+        self.assertEqual(typed, 400)
+        self.assertEqual(typed_body["error"]["message"], "unexpected field user_type")
+        self.assertNotIn("admin", typed_body["error"]["message"])
         self.assertEqual(self.gaia.calls, [])
 
         malformed, malformed_body = _call(self.app, "POST", "/v1/accounts", b"{not json")
@@ -184,7 +202,7 @@ class CreateAccountTest(unittest.TestCase):
             "The statement violates a constraint.",
             "users_email_unique",
         )
-        status, body = _call(self.app, "POST", "/v1/accounts", {"email": STORED})
+        status, body = _call(self.app, "POST", "/v1/accounts", {"name": "Ada Lovelace", "email": STORED})
         self.assertEqual(status, 409)
         self.assertEqual(body["error"]["code"], "email_already_registered")
         self.assertNotIn("constraint", body["error"])
@@ -193,7 +211,7 @@ class CreateAccountTest(unittest.TestCase):
 
     def test_an_unreachable_gaia_hides_its_text(self) -> None:
         self.gaia.error = GaiaError(0, "unavailable", "Gaia is not reachable.")
-        status, body = _call(self.app, "POST", "/v1/accounts", {"email": STORED})
+        status, body = _call(self.app, "POST", "/v1/accounts", {"name": "Ada Lovelace", "email": STORED})
         self.assertEqual(status, 500)
         self.assertEqual(body["error"]["code"], "internal_error")
         self.assertNotIn("reachable", body["error"]["message"])
@@ -224,13 +242,16 @@ class CreateAccountTest(unittest.TestCase):
 
         request = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/accounts",
-            data=json.dumps({"email": ADDRESS}).encode(),
+            data=json.dumps({"name": "Ada Lovelace", "email": ADDRESS}).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=5) as response:
             self.assertEqual(response.status, 201)
-            self.assertEqual(json.load(response), {"user_id": USER_ID, "email": STORED})
+            self.assertEqual(
+                json.load(response),
+                {"user_id": USER_ID, "name": "Ada Lovelace", "email": STORED, "user_type": "member"},
+            )
 
 
 class SettingsTest(unittest.TestCase):
@@ -280,8 +301,11 @@ class _Accounts:
     def __init__(self, users: list[dict[str, Any]], patients: dict[str, list[str]] | None = None) -> None:
         self.users = users
         self.patients = {} if patients is None else patients
+        self.coverage: dict[str, dict[str, Any]] = {}
         self.calls: list[dict[str, Any]] = []
         self.error: GaiaError | None = None
+        self.write_error: GaiaError | None = None
+        self.insert_error: GaiaError | None = None
         self.transaction_error: GaiaError | None = None
 
     def select(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -293,6 +317,9 @@ class _Accounts:
             if column["value"] not in self.patients:
                 return {"rows": []}
             return {"rows": [{"patient_ids": self.patients[column["value"]]}]}
+        if body["table"] == "patient_health_coverage":
+            row = self.coverage.get(column["value"])
+            return {"rows": [] if row is None else [row]}
         if column["column"] == "token_hash":
             matched = [user for user in self.users if user.get("token_hash") == column["value"]]
         elif column["column"] == "id":
@@ -301,7 +328,27 @@ class _Accounts:
             matched = []
         return {"rows": matched[:1]}
 
+    def insert(self, body: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(body)
+        if self.insert_error is not None:
+            error = self.insert_error
+            self.insert_error = None
+            raise error
+        if self.write_error is not None:
+            raise self.write_error
+        row = dict(body["rows"][0])
+        row.setdefault("id", USER_ID)
+        return {"rows": [row]}
+
     def update(self, body: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(body)
+        if self.write_error is not None:
+            raise self.write_error
+        if self.error is not None:
+            raise self.error
+        return {"count": 1}
+
+    def delete(self, body: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(body)
         if self.error is not None:
             raise self.error
@@ -444,6 +491,11 @@ class DeleteAccountTest(unittest.TestCase):
                 "operations": [
                     {
                         "op": "delete",
+                        "table": "patient_health_coverage",
+                        "filters": [{"column": "patient_id", "op": "eq", "value": USER_ID}],
+                    },
+                    {
+                        "op": "delete",
                         "table": "patients",
                         "filters": [{"column": "doctor_id", "op": "eq", "value": USER_ID}],
                         "require_count": 1,
@@ -463,7 +515,10 @@ class DeleteAccountTest(unittest.TestCase):
         alone = _Accounts([_person(ADMIN_ID, ADMIN_TOKEN, "admin")])
         own, own_body = _call(self._app(alone), "DELETE", f"/v1/accounts/{ADMIN_ID}", token=ADMIN_TOKEN)
         self.assertEqual((own, own_body), (204, None))
-        self.assertEqual([step["table"] for step in alone.calls[-1]["operations"]], ["users"])
+        self.assertEqual(
+            [step["table"] for step in alone.calls[-1]["operations"]],
+            ["patient_health_coverage", "users"],
+        )
 
     def test_a_non_empty_list_or_an_audit_reference_deletes_nothing(self) -> None:
         patient = "6b9f1c2a-1111-4222-8333-444455556666"
@@ -474,7 +529,7 @@ class DeleteAccountTest(unittest.TestCase):
         self.assertEqual(
             body["error"]["message"],
             "This account is named by a request or a workflow row, its patient list is not empty, "
-            "or the member still has a coverage row.",
+            "or its id is on an officer or reviewer list.",
         )
         self.assertNotIn(patient, json.dumps(body))
         self.assertNotIn("operations", json.dumps(gaia.calls))
@@ -524,3 +579,523 @@ class DeleteAccountTest(unittest.TestCase):
         self.assertEqual(posted, 405)
         self.assertEqual(posted_body["error"]["code"], "method_not_allowed")
         self.assertNotIn("reachable", json.dumps(body))
+
+        listed = _Accounts([_person(ADMIN_ID, ADMIN_TOKEN, "admin"), {"id": USER_ID}])
+        listed.transaction_error = GaiaError(
+            409,
+            "constraint_violation",
+            "The statement violates a constraint.",
+            "users_on_patient_list",
+        )
+        stayed, stayed_body = _call(self._app(listed), "DELETE", f"/v1/accounts/{USER_ID}", token=ADMIN_TOKEN)
+        self.assertEqual(stayed, 409)
+        self.assertEqual(stayed_body["error"]["code"], "account_in_use")
+        self.assertEqual(listed.calls[-1]["operations"][0]["table"], "patient_health_coverage")
+        self.assertNotIn("users_on_patient_list", json.dumps(stayed_body))
+
+
+MEMBER_TOKEN = "example-member-token"
+COVERAGE = {
+    "health_plan_name": " Oxbridge PPO ",
+    "health_plan_id": " OXB-1005 ",
+    "coverage_start": "2026-01-01",
+    "coverage_end": "2028-12-31",
+}
+STORED_COVERAGE = {
+    "patient_id": USER_ID,
+    "health_plan_name": "Oxbridge PPO",
+    "health_plan_id": "OXB-1005",
+    "coverage_start": "2026-01-01",
+    "coverage_end": "2028-12-31",
+    "coverage_list": [],
+}
+
+
+class AccountUpdateTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.handler = _Capture()
+        self.log = logging.getLogger("apollo.http")
+        self.log.setLevel(logging.INFO)
+        self.log.addHandler(self.handler)
+
+    def tearDown(self) -> None:
+        self.log.removeHandler(self.handler)
+
+    def _app(self, gaia: _Accounts) -> App:
+        return App(gaia, clock=lambda: NOW)
+
+    def test_a_member_renames_itself_and_keeps_its_own_email(self) -> None:
+        member = _person(USER_ID, MEMBER_TOKEN, "member")
+        member["name"] = "Ada Lovelace"
+        member["email"] = STORED
+        gaia = _Accounts([member])
+        status, body = _call(
+            self._app(gaia),
+            "PATCH",
+            f"/v1/accounts/{USER_ID.upper()}",
+            {"name": " Ada Byron ", "email": " ADA@example.com "},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"user_id": USER_ID, "name": "Ada Byron", "email": STORED})
+        self.assertEqual(gaia.calls[-1]["set"], {"name": "Ada Byron"})
+        self.assertNotIn("email", gaia.calls[-1]["set"])
+        self.assertEqual(gaia.calls[0]["filters"][0]["column"], "token_hash")
+        self.assertEqual(len(gaia.calls), 2)
+        self.assertNotIn(MEMBER_TOKEN, self.handler.messages[-1])
+        self.assertNotIn(STORED, self.handler.messages[-1])
+
+    def test_an_admin_updates_another_account_and_a_stranger_does_not_read_it(self) -> None:
+        member = {"id": USER_ID, "name": "Ada Lovelace", "email": STORED, "user_type": "member"}
+        gaia = _Accounts([_person(ADMIN_ID, ADMIN_TOKEN, "admin"), _person(OFFICER_ID, OFFICER_TOKEN, "officer"), member])
+        refused, refused_body = _call(
+            self._app(gaia),
+            "PATCH",
+            f"/v1/accounts/{USER_ID}",
+            {"email": "other@example.com"},
+            token=OFFICER_TOKEN,
+        )
+        self.assertEqual(refused, 403)
+        self.assertEqual(refused_body["error"]["code"], "permission_denied")
+        self.assertEqual([call["filters"][0]["column"] for call in gaia.calls], ["token_hash"])
+
+        status, body = _call(
+            self._app(gaia),
+            "PATCH",
+            f"/v1/accounts/{USER_ID}",
+            {"email": "Other@Example.com"},
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"user_id": USER_ID, "name": "Ada Lovelace", "email": "other@example.com"})
+        self.assertEqual(gaia.calls[-1]["set"], {"email": "other@example.com"})
+
+        gaia.write_error = GaiaError(409, "constraint_violation", "The statement violates a constraint.", "users_email_unique")
+        taken, taken_body = _call(
+            self._app(gaia),
+            "PATCH",
+            f"/v1/accounts/{USER_ID}",
+            {"email": "admin@example.com"},
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(taken, 409)
+        self.assertEqual(taken_body["error"]["code"], "email_already_registered")
+        self.assertNotIn("admin@example.com", json.dumps(taken_body))
+
+    def test_a_signed_in_officer_cannot_create_an_account(self) -> None:
+        gaia = _Accounts([_person(OFFICER_ID, OFFICER_TOKEN, "officer"), _person(ADMIN_ID, ADMIN_TOKEN, "admin")])
+        status, body = _call(
+            self._app(gaia),
+            "POST",
+            "/v1/accounts",
+            {"name": "Ada Lovelace", "email": STORED},
+            token=OFFICER_TOKEN,
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"]["code"], "permission_denied")
+        self.assertEqual(body["error"]["message"], "Only an admin may create an account.")
+        self.assertEqual([call.get("table") for call in gaia.calls], ["users"])
+        self.assertEqual(gaia.calls[0]["filters"][0]["column"], "token_hash")
+        self.assertNotIn(STORED, json.dumps(gaia.calls))
+
+        created, created_body = _call(
+            self._app(gaia),
+            "POST",
+            "/v1/accounts",
+            {"name": " Ada Lovelace ", "email": ADDRESS},
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(created, 201)
+        self.assertEqual(created_body["user_type"], "member")
+        self.assertEqual(created_body["name"], "Ada Lovelace")
+        self.assertEqual(gaia.calls[-1]["rows"][0]["user_type"], "member")
+        self.assertNotIn(ADMIN_TOKEN, self.handler.messages[-1])
+
+        reviewer, reviewer_body = _call(
+            self._app(gaia),
+            "POST",
+            "/v1/accounts",
+            {"name": "Nurse Reviewer", "email": "nurse@example.com", "user_type": " reviewer "},
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(reviewer, 201)
+        self.assertEqual(reviewer_body["user_type"], "reviewer")
+        self.assertEqual(gaia.calls[-1]["rows"][0]["practice_name"], None)
+        self.assertEqual(gaia.calls[-1]["rows"][0]["timezone"], None)
+
+        blank, blank_body = _call(
+            self._app(gaia),
+            "POST",
+            "/v1/accounts",
+            {"name": "Nurse Reviewer", "email": "nurse@example.com", "user_type": "  "},
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(blank, 400)
+        self.assertEqual(blank_body["error"]["code"], "invalid_user_type")
+        inserts = [call for call in gaia.calls if "rows" in call]
+        self.assertEqual(inserts[-1]["rows"][0]["user_type"], "reviewer")
+
+        officer, officer_body = _call(
+            self._app(gaia),
+            "POST",
+            "/v1/accounts",
+            {"name": "Maine", "email": "maine@example.com", "user_type": "officer"},
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(officer, 400)
+        self.assertEqual(officer_body["error"]["code"], "invalid_practice")
+
+        timezone, timezone_body = _call(
+            self._app(gaia),
+            "POST",
+            "/v1/accounts",
+            {
+                "name": "Maine",
+                "email": "maine@example.com",
+                "user_type": "officer",
+                "practice_name": "Maine Orthopedics",
+            },
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(timezone, 400)
+        self.assertEqual(timezone_body["error"]["code"], "invalid_timezone")
+
+    def test_an_admin_creates_an_officer_and_a_bad_type_is_refused(self) -> None:
+        gaia = _Accounts([_person(ADMIN_ID, ADMIN_TOKEN, "admin")])
+        created, created_body = _call(
+            self._app(gaia),
+            "POST",
+            "/v1/accounts",
+            {
+                "name": " Vermont Clinic ",
+                "email": "vermont@example.com",
+                "user_type": "officer",
+                "practice_name": " Vermont Clinic ",
+                "timezone": " America/New_York ",
+            },
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(created, 201)
+        self.assertEqual(created_body["user_type"], "officer")
+        self.assertEqual(gaia.calls[-1]["rows"][0]["name"], "Vermont Clinic")
+        self.assertEqual(gaia.calls[-1]["rows"][0]["practice_name"], "Vermont Clinic")
+        self.assertEqual(gaia.calls[-1]["rows"][0]["timezone"], "America/New_York")
+
+        gaia.write_error = GaiaError(
+            409,
+            "constraint_violation",
+            "The statement violates a constraint.",
+            "users_user_type_fkey",
+        )
+        unknown, unknown_body = _call(
+            self._app(gaia),
+            "POST",
+            "/v1/accounts",
+            {"name": "Auditor", "email": "auditor@example.com", "user_type": "auditor"},
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(unknown, 400)
+        self.assertEqual(unknown_body["error"]["code"], "invalid_user_type")
+        self.assertNotIn("auditor", json.dumps(unknown_body))
+        self.assertNotIn("users_user_type_fkey", json.dumps(unknown_body))
+
+        gaia.write_error = GaiaError(
+            409,
+            "constraint_violation",
+            "The statement violates a constraint.",
+            "users_timezone_iana",
+        )
+        zone, zone_body = _call(
+            self._app(gaia),
+            "POST",
+            "/v1/accounts",
+            {
+                "name": "Vermont Clinic",
+                "email": "vermont@example.com",
+                "user_type": "officer",
+                "practice_name": "Vermont Clinic",
+                "timezone": "Not/AZone",
+            },
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(zone, 400)
+        self.assertEqual(zone_body["error"]["code"], "invalid_timezone")
+        self.assertNotIn("Not/AZone", json.dumps(zone_body))
+
+        gaia.write_error = None
+        inserts = [call for call in gaia.calls if "rows" in call]
+        extra, extra_body = _call(
+            self._app(gaia),
+            "POST",
+            "/v1/accounts",
+            {"name": "Ada Lovelace", "email": STORED, "user_type": "member", "practice_name": "Some Practice"},
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(extra, 400)
+        self.assertEqual(extra_body["error"]["code"], "invalid_account")
+        self.assertEqual([call for call in gaia.calls if "rows" in call], inserts)
+
+    def test_an_empty_update_writes_nothing_and_an_unknown_account_is_not_found(self) -> None:
+        member = _person(USER_ID, MEMBER_TOKEN, "member")
+        member["name"] = "Ada Lovelace"
+        member["email"] = STORED
+        gaia = _Accounts([member, _person(ADMIN_ID, ADMIN_TOKEN, "admin")])
+        status, body = _call(self._app(gaia), "PATCH", f"/v1/accounts/{USER_ID}", {}, token=MEMBER_TOKEN)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"user_id": USER_ID, "name": "Ada Lovelace", "email": STORED})
+        self.assertEqual([call["filters"][0]["column"] for call in gaia.calls], ["token_hash"])
+
+        missing = "9e2a4f5d-4444-4555-8666-777788889999"
+        unknown, unknown_body = _call(
+            self._app(gaia),
+            "PATCH",
+            f"/v1/accounts/{missing}",
+            {"name": "Dana Ortiz"},
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(unknown, 404)
+        self.assertEqual(unknown_body["error"]["code"], "unknown_user")
+        self.assertNotIn("set", gaia.calls[-1])
+
+
+class CoverageTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.handler = _Capture()
+        self.log = logging.getLogger("apollo.http")
+        self.log.setLevel(logging.INFO)
+        self.log.addHandler(self.handler)
+
+    def tearDown(self) -> None:
+        self.log.removeHandler(self.handler)
+
+    def _app(self, gaia: _Accounts) -> App:
+        return App(gaia, clock=lambda: NOW)
+
+    def _member(self) -> dict[str, Any]:
+        member = _person(USER_ID, MEMBER_TOKEN, "member")
+        member["name"] = "Ada Lovelace"
+        member["email"] = STORED
+        return member
+
+    def test_a_member_records_and_replaces_coverage_without_removing_the_account(self) -> None:
+        gaia = _Accounts([self._member(), _person(OFFICER_ID, OFFICER_TOKEN, "officer")])
+        status, body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID.upper()}/coverage",
+            COVERAGE,
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(body, STORED_COVERAGE)
+        self.assertEqual(gaia.calls[-1]["table"], "patient_health_coverage")
+        self.assertEqual(gaia.calls[-1]["rows"][0]["health_plan_id"], "OXB-1005")
+        self.assertNotIn("OXB-1005", self.handler.messages[-1])
+
+        gaia.coverage[USER_ID] = STORED_COVERAGE
+        again, again_body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            {**COVERAGE, "coverage_end": "2027-12-31"},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(again, 200)
+        self.assertEqual(again_body["coverage_end"], "2027-12-31")
+        self.assertEqual(gaia.calls[-1]["set"]["coverage_end"], "2027-12-31")
+        self.assertNotIn("patient_id", gaia.calls[-1]["set"])
+
+        removed, removed_body = _call(
+            self._app(gaia),
+            "DELETE",
+            f"/v1/accounts/{USER_ID}/coverage",
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual((removed, removed_body), (204, None))
+        self.assertEqual(gaia.calls[-1]["table"], "patient_health_coverage")
+        self.assertNotIn("users", gaia.calls[-1]["table"])
+
+    def test_bad_coverage_and_other_callers_are_refused(self) -> None:
+        gaia = _Accounts(
+            [
+                self._member(),
+                _person(OFFICER_ID, OFFICER_TOKEN, "officer"),
+                _person(ADMIN_ID, ADMIN_TOKEN, "admin"),
+            ]
+        )
+        missing_end, missing_body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            {"health_plan_name": "Oxbridge PPO", "health_plan_id": "OXB-1005", "coverage_start": "2026-01-01"},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(missing_end, 400)
+        self.assertEqual(missing_body["error"]["code"], "invalid_coverage")
+        self.assertEqual([call["filters"][0]["column"] for call in gaia.calls], ["token_hash"])
+
+        officer, officer_body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{OFFICER_ID}/coverage",
+            COVERAGE,
+            token=OFFICER_TOKEN,
+        )
+        self.assertEqual(officer, 403)
+        self.assertEqual(officer_body["error"]["code"], "permission_denied")
+
+        stranger, stranger_body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            COVERAGE,
+            token=OFFICER_TOKEN,
+        )
+        self.assertEqual(stranger, 403)
+        self.assertEqual([call["table"] for call in gaia.calls if call.get("table") == "patient_health_coverage"], [])
+
+        admin_self, admin_self_body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{ADMIN_ID}/coverage",
+            COVERAGE,
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(admin_self, 403)
+
+        typed, typed_body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{OFFICER_ID}/coverage",
+            COVERAGE,
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(typed, 409)
+        self.assertEqual(typed_body["error"]["code"], "coverage_member")
+        self.assertNotIn("officer", json.dumps(typed_body))
+
+        absent, absent_body = _call(
+            self._app(gaia),
+            "DELETE",
+            f"/v1/accounts/{USER_ID}/coverage",
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(absent, 404)
+        self.assertEqual(absent_body["error"]["code"], "coverage_not_found")
+
+        gaia.write_error = GaiaError(
+            409,
+            "constraint_violation",
+            "The statement violates a constraint.",
+            "patient_health_coverage_plan_id_unique",
+        )
+        taken, taken_body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            COVERAGE,
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(taken, 409)
+        self.assertEqual(taken_body["error"]["code"], "plan_id_already_registered")
+        self.assertNotIn("OXB-1005", json.dumps(taken_body))
+
+        gaia.write_error = None
+        gaia.coverage[USER_ID] = STORED_COVERAGE
+        gaia.write_error = GaiaError(
+            409,
+            "constraint_violation",
+            "The statement violates a constraint.",
+            "patient_health_coverage_plan_id_unique",
+        )
+        replaced, replaced_body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            {**COVERAGE, "health_plan_id": "OXB-TAKEN"},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(replaced, 409)
+        self.assertEqual(replaced_body["error"]["code"], "plan_id_already_registered")
+        self.assertEqual(gaia.calls[-1]["set"]["health_plan_id"], "OXB-TAKEN")
+        self.assertNotIn("OXB-TAKEN", json.dumps(replaced_body))
+
+    def test_coverage_shape_and_a_lost_insert_are_refused_or_replaced(self) -> None:
+        gaia = _Accounts([self._member(), _person(OFFICER_ID, OFFICER_TOKEN, "officer"), _person(ADMIN_ID, ADMIN_TOKEN, "admin")])
+        blank, blank_body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            {**COVERAGE, "health_plan_name": "  "},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(blank, 400)
+        self.assertEqual(blank_body["error"]["code"], "invalid_coverage")
+
+        impossible, impossible_body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            {**COVERAGE, "coverage_end": "2026-02-31"},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(impossible, 400)
+        self.assertEqual(impossible_body["error"]["code"], "invalid_coverage")
+
+        listed, listed_body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            {**COVERAGE, "coverage_list": [{"health_plan_name": "Other"}]},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(listed, 400)
+        self.assertEqual(listed_body["error"]["code"], "invalid_coverage")
+        self.assertEqual([call["table"] for call in gaia.calls if call.get("table") == "patient_health_coverage"], [])
+
+        gaia.insert_error = GaiaError(
+            409,
+            "constraint_violation",
+            "The statement violates a constraint.",
+            "patient_health_coverage_pkey",
+        )
+        raced, raced_body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            COVERAGE,
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(raced, 200)
+        self.assertEqual(raced_body["patient_id"], USER_ID)
+        self.assertEqual(gaia.calls[-1]["filters"], [{"column": "patient_id", "op": "eq", "value": USER_ID}])
+        self.assertIn("set", gaia.calls[-1])
+        self.assertNotIn("patient_health_coverage_pkey", json.dumps(raced_body))
+
+        own, own_body = _call(
+            self._app(gaia),
+            "DELETE",
+            f"/v1/accounts/{OFFICER_ID}/coverage",
+            token=OFFICER_TOKEN,
+        )
+        self.assertEqual(own, 403)
+        self.assertEqual(own_body["error"]["code"], "permission_denied")
+
+        stranger, stranger_body = _call(
+            self._app(gaia),
+            "DELETE",
+            f"/v1/accounts/{USER_ID}/coverage",
+            token=OFFICER_TOKEN,
+        )
+        self.assertEqual(stranger, 403)
+        self.assertEqual(stranger_body["error"]["code"], "permission_denied")
+        self.assertNotIn("patient_health_coverage", [call.get("table") for call in gaia.calls[-2:]])
+
+        admin, admin_body = _call(
+            self._app(gaia),
+            "DELETE",
+            f"/v1/accounts/{OFFICER_ID}/coverage",
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(admin, 404)
+        self.assertEqual(admin_body["error"]["code"], "coverage_not_found")

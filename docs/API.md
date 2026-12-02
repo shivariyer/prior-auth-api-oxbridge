@@ -75,7 +75,7 @@ Returns:
   - `created_at` (`timestamptz`)
 - **422** `submission_invalid` — `error.code`, `error.message`, and `error.issues`. Each issue has `field`, `code`, and `message`. Every applicable code is included:
   - `patient_not_linked` — the patient is not on this office's list.
-  - `coverage_inactive` — coverage does not cover the date of service.
+  - `coverage_inactive` — the member has no coverage row, or the date of service falls outside a covered span.
   - `date_of_service_in_the_past` — the date is before today in the officer's timezone.
   - `date_of_service_too_far` — the date is more than 365 days after today in that timezone.
   - `diagnosis_invalid` — the value is not an ICD-10 shape, for example `M54.5`.
@@ -165,7 +165,7 @@ Returns:
 
 - **200** — one request when `id` is set. `{ "requests": [ ... ] }` when it is not. The list omits `events`. While a request is `pending` or `expired`, every procedure `decision` is `pending` and `denial_reason` is absent.
   - **Member** — `id` (`uuid`), `date_of_service` (`date`), `diagnosis` (`text`), `approval_status` (`text`), `procedures` (array of `line_number`, `code`, `code_system`, `units`, `decision`).
-  - **Officer** — the member fields, plus `patient_id` (`uuid`, the member's account id), `health_plan_id` (`text`), `patient_name` (`text`, that member's account name), `practice_name` (`text`, the requester's practice name), `requester_notes` (`text`, nullable), `created_at` (`timestamptz`).
+  - **Officer** — the member fields, plus `patient_id` (`uuid`, the member's account id), `health_plan_id` (`text`, nullable; the member's plan id while a coverage row exists, null after that row is removed), `patient_name` (`text`, that member's account name), `practice_name` (`text`, the requester's practice name), `requester_notes` (`text`, nullable), `created_at` (`timestamptz`).
   - **Reviewer** — the officer fields, plus `assigned_to` (`uuid`, nullable), `assigned_date` (`timestamptz`, nullable), `last_reviewed_by` (`uuid`, nullable), `last_reviewed_at` (`timestamptz`, nullable), and `denial_reason` (`text`, nullable) on each procedure.
   - **Caller with `view_audit`** — the reviewer fields, and on a single request only, `events` (array), oldest first. Each event has `action` (`text`: `submitted`, `picked_up`, `reassigned`, `decided`, or `expired`), `actor_kind` (`text`: `user` or `system`), `actor_user_id` (`uuid`, nullable; null on the system `expired` step), `at` (`timestamptz`), `assigned_to` (`uuid`, nullable), `outcome` (`text`, nullable; set on `decided`), and on `decided` a `procedures` array of `line_number`, `decision`, and `denial_reason` when the caller also holds `view_denial_reason`. A caller without `view_audit` gets the same request with `events` absent. That is not a 403.
 - **401** — `error.code` `session_invalid`, `error.message`.
@@ -345,7 +345,10 @@ Propylon exposes no API. The browser sends it an `HttpOnly` session cookie. Prop
 Identity. Base URL `http://apollo.localhost`.
 
 - [CreateAccount](#createaccount)
+- [UpdateAccount](#updateaccount)
 - [DeleteAccount](#deleteaccount)
+- [SetCoverage](#setcoverage)
+- [DeleteCoverage](#deletecoverage)
 - [DisableAccount](#disableaccount)
 - [EnableAccount](#enableaccount)
 - [Login](#login)
@@ -359,16 +362,32 @@ Identity. Base URL `http://apollo.localhost`.
 
 `POST /v1/accounts`
 
-Unauthenticated. Creates an enabled user with no user type and no patient list. Email is trimmed and lowercased.
+Creates an enabled account. The stored name is trimmed and cannot be blank. The stored email is trimmed and lowercased. The stored user type is `member`, unless an admin sends another type. An officer also needs a practice name and a timezone. Any other type leaves those null. No coverage row is written. The new account id is the patient id a later [SetCoverage](#setcoverage) call uses when the account is a member. A member can log in, with the member permission list, before that coverage row exists.
+
+No `Authorization` header means the caller is registering themselves. An admin's bearer token creates the account in the body and leaves the admin's session as it is. A missing, unknown, revoked, or expired token is **401** `session_invalid` and creates nothing. A disabled admin is **403** `account_disabled`. Any other signed-in caller is **403** `permission_denied`, and the email is not looked up.
+
+`users.email` is unique. `Ada@example.com` and `ada@example.com` are the same address.
 
 Arguments:
 
+- `name` (`text`, required) — display name. Blank after trimming is refused.
 - `email` (`text`, required) — the address that will be allowed to log in.
+- `user_type` (`text`) — an admin may send this. Omitted means `member`. Blank is refused. A caller who is registering themselves cannot send it. The type has to be a row in `permissions`.
+- `practice_name` (`text`) — required when an admin sets `user_type` to `officer`. Must not be sent for another type.
+- `timezone` (`text`) — required when an admin sets `user_type` to `officer`. An IANA timezone. Must not be sent for another type.
 
 Returns:
 
-- **201** — `user_id` (`uuid`), `email` (`text`, trimmed and lowercased).
+- **201** — `user_id` (`uuid`), `name` (`text`), `email` (`text`, trimmed and lowercased), `user_type` (`text`).
+- **400** `invalid_name` — `error.code`, `error.message`.
 - **400** `invalid_email` — `error.code`, `error.message`.
+- **400** `invalid_user_type` — `error.code`, `error.message`. Unknown type, or a blank type.
+- **400** `invalid_practice` — `error.code`, `error.message`. An officer account is missing a practice name.
+- **400** `invalid_timezone` — `error.code`, `error.message`. An officer account is missing a timezone, or the timezone is not an IANA name.
+- **400** `invalid_account` — `error.code`, `error.message`. The body is not an object, it has an unexpected field, or a practice name or a timezone was sent for a type other than officer.
+- **401** `session_invalid` — `error.code`, `error.message`. A token was sent and cannot be used.
+- **403** `account_disabled` — `error.code`, `error.message`. The caller's own account is disabled.
+- **403** `permission_denied` — `error.code`, `error.message`. The caller is signed in and is not an admin.
 - **409** `email_already_registered` — `error.code`, `error.message`.
 
 Example call:
@@ -378,7 +397,7 @@ POST /v1/accounts HTTP/1.1
 Host: apollo.localhost
 Content-Type: application/json
 
-{ "email": "ada@example.com" }
+{ "name": "Ada Lovelace", "email": "ada@example.com" }
 ```
 
 Example return:
@@ -389,6 +408,60 @@ Content-Type: application/json
 
 {
   "user_id": "5e6f7081-9999-4aaa-8bbb-222233334444",
+  "name": "Ada Lovelace",
+  "email": "ada@example.com",
+  "user_type": "member"
+}
+```
+
+An admin sends the same body with `Authorization: Bearer <admin token>`. To create a reviewer, the admin adds `"user_type": "reviewer"`.
+
+### UpdateAccount
+
+`PATCH /v1/accounts/{user_id}`
+
+The caller is that account, or an admin. Changes the display name, the email, or both. The session stays. A rename writes `users.name` only. Saving the account's own email, after trim and lowercase, changes nothing. A body with neither `name` nor `email` changes nothing either: the account is not written, and the response is the stored name and email. Another account's email is **409** `email_already_registered`. `Ada@example.com` and `ada@example.com` are the same address.
+
+A caller who is neither this account nor an admin is **403** `permission_denied`, and the target is not read. An admin naming an unknown id gets **404** `unknown_user`.
+
+Arguments:
+
+- `user_id` (path, required) — the account to change.
+- `name` (`text`) — display name. Blank after trimming is refused. Omitted leaves the stored name.
+- `email` (`text`) — login address. The same shape rules as [CreateAccount](#createaccount). Omitted leaves the stored email.
+
+Returns:
+
+- **200** — `user_id` (`uuid`), `name` (`text`), `email` (`text`).
+- **400** `invalid_name` — `error.code`, `error.message`.
+- **400** `invalid_email` — `error.code`, `error.message`.
+- **400** `invalid_account` — `error.code`, `error.message`. The body is not an object, or it has an unexpected field.
+- **401** `session_invalid` — `error.code`, `error.message`.
+- **403** `account_disabled` — `error.code`, `error.message`. The caller's own account is disabled.
+- **403** `permission_denied` — `error.code`, `error.message`. The caller is neither this account nor an admin.
+- **404** `unknown_user` — `error.code`, `error.message`.
+- **409** `email_already_registered` — `error.code`, `error.message`.
+
+Example call:
+
+```http
+PATCH /v1/accounts/5e6f7081-9999-4aaa-8bbb-222233334444 HTTP/1.1
+Host: apollo.localhost
+Authorization: Bearer example-session-token
+Content-Type: application/json
+
+{ "name": "Ada Byron" }
+```
+
+Example return:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{
+  "user_id": "5e6f7081-9999-4aaa-8bbb-222233334444",
+  "name": "Ada Byron",
   "email": "ada@example.com"
 }
 ```
@@ -397,7 +470,9 @@ Content-Type: application/json
 
 `DELETE /v1/accounts/{user_id}`
 
-Requires an admin's bearer token. The path may name the caller's own account. Deletes that account. An officer or reviewer whose patient list is empty loses that `patients` row in the same transaction. An account named by a request or a workflow row stays. An account whose patient list is non-empty stays too, and so does that list. A member who still has a coverage row stays, because that row references the account.
+Requires an admin's bearer token. The path may name the caller's own account. Deletes that account. When the account has a coverage row, that row is deleted in the same transaction, before the account. The coverage delete is kept only when the account delete commits. An officer or reviewer whose patient list is empty loses that `patients` row in the same transaction.
+
+The account stays, and so does its coverage row, when a request names the account, a workflow row names it, its own patient list is non-empty, or its id is on an officer or reviewer list. A request names the account as `patient_id`, `requester_id`, or `last_reviewed_by`. Apollo does not read `requests`. The database refuses the account delete, and the transaction rolls the coverage delete back with it.
 
 Arguments:
 
@@ -409,7 +484,7 @@ Returns:
 - **401** `session_invalid` — `error.code`, `error.message`.
 - **403** — `error.code`, `error.message`. The caller is not an admin.
 - **404** — `error.code`, `error.message`. Unknown `user_id`.
-- **409** `account_in_use` — `error.code`, `error.message`. The account is named by a request or a workflow row, its patient list is non-empty, or the member still has a coverage row. Nothing is deleted.
+- **409** `account_in_use` — `error.code`, `error.message`. A request or a workflow row names the account, its own patient list is non-empty, or its id is on an officer or reviewer list. Nothing is deleted.
 
 Example call:
 
@@ -417,6 +492,104 @@ Example call:
 DELETE /v1/accounts/5e6f7081-9999-4aaa-8bbb-222233334444 HTTP/1.1
 Host: apollo.localhost
 Authorization: Bearer example-admin-token
+```
+
+Example return:
+
+```http
+HTTP/1.1 204 No Content
+```
+
+### SetCoverage
+
+`PUT /v1/accounts/{user_id}/coverage`
+
+The caller is that member, or an admin. Writes the one coverage row for that member. The path id is the patient id. The body has no patient id. The first call inserts the row and returns **201**. A later call replaces that same row and returns **200**. Both return the stored coverage.
+
+`coverage_end` is required on the primary span and on every extra span. An omitted `coverage_list` is stored as `[]`. A missing or null end, an end before the start, or an extra span that is not the four-field shape, is **400** `invalid_coverage`. A plan id already stored on another member's row is **409** `plan_id_already_registered`. Saving this row's own plan id is the update.
+
+A caller who is neither this account nor an admin is **403** `permission_denied`, and the target is not read. The account itself is refused the same way when it is not a member. An admin naming an unknown id gets **404** `unknown_user`. An admin naming an account that is not a member gets **409** `coverage_member`.
+
+Arguments:
+
+- `user_id` (path, required) — the member whose coverage this is.
+- `health_plan_name` (`text`, required) — trimmed and non-empty.
+- `health_plan_id` (`text`, required) — trimmed and non-empty. Unique across coverage rows.
+- `coverage_start` (`date`, required) — `YYYY-MM-DD`.
+- `coverage_end` (`date`, required) — `YYYY-MM-DD`, on or after `coverage_start`.
+- `coverage_list` (array, optional) — extra spans. Each object has `health_plan_name`, `health_plan_id`, `coverage_start`, and `coverage_end`, with the same rules. No other keys.
+
+Returns:
+
+- **201** — the row was inserted. `patient_id` (`uuid`), `health_plan_name` (`text`), `health_plan_id` (`text`), `coverage_start` (`date`), `coverage_end` (`date`), `coverage_list` (array).
+- **200** — the existing row was replaced. The same body as **201**.
+- **400** `invalid_coverage` — `error.code`, `error.message`.
+- **401** `session_invalid` — `error.code`, `error.message`.
+- **403** `account_disabled` — `error.code`, `error.message`. The caller's own account is disabled.
+- **403** `permission_denied` — `error.code`, `error.message`. The caller is neither this member nor an admin.
+- **404** `unknown_user` — `error.code`, `error.message`.
+- **409** `coverage_member` — `error.code`, `error.message`. The account is not a member.
+- **409** `plan_id_already_registered` — `error.code`, `error.message`.
+
+Example call:
+
+```http
+PUT /v1/accounts/5e6f7081-9999-4aaa-8bbb-222233334444/coverage HTTP/1.1
+Host: apollo.localhost
+Authorization: Bearer example-session-token
+Content-Type: application/json
+
+{
+  "health_plan_name": "Oxbridge PPO",
+  "health_plan_id": "OXB-1005",
+  "coverage_start": "2026-01-01",
+  "coverage_end": "2028-12-31"
+}
+```
+
+Example return:
+
+```http
+HTTP/1.1 201 Created
+Content-Type: application/json
+
+{
+  "patient_id": "5e6f7081-9999-4aaa-8bbb-222233334444",
+  "health_plan_name": "Oxbridge PPO",
+  "health_plan_id": "OXB-1005",
+  "coverage_start": "2026-01-01",
+  "coverage_end": "2028-12-31",
+  "coverage_list": []
+}
+```
+
+### DeleteCoverage
+
+`DELETE /v1/accounts/{user_id}/coverage`
+
+The caller is that member, or an admin. Deletes that member's coverage row and leaves the account. A request that names the member stays. An officer or reviewer list that contains the member keeps that id. The next save of such a list needs the coverage row back, or that id taken off the list.
+
+A caller who is neither this account nor an admin is **403** `permission_denied`, and the target is not read. The account itself is refused the same way when it is not a member. An admin naming an unknown id gets **404** `unknown_user`. An account with no coverage row gets **404** `coverage_not_found`.
+
+Arguments:
+
+- `user_id` (path, required) — the member whose coverage row to remove.
+
+Returns:
+
+- **204** — empty body.
+- **401** `session_invalid` — `error.code`, `error.message`.
+- **403** `account_disabled` — `error.code`, `error.message`. The caller's own account is disabled.
+- **403** `permission_denied` — `error.code`, `error.message`. The caller is neither this account nor an admin.
+- **404** `unknown_user` — `error.code`, `error.message`.
+- **404** `coverage_not_found` — `error.code`, `error.message`.
+
+Example call:
+
+```http
+DELETE /v1/accounts/5e6f7081-9999-4aaa-8bbb-222233334444/coverage HTTP/1.1
+Host: apollo.localhost
+Authorization: Bearer example-session-token
 ```
 
 Example return:
@@ -493,21 +666,19 @@ HTTP/1.1 204 No Content
 
 `POST /v1/sessions`
 
-Unauthenticated. Succeeds when the email matches an enabled user, including a user with no user type. Fails when the email is unknown. A disabled account fails and does not replace the session. A new login replaces the previous token, so an account has one session. The token lasts 12 hours. The database stores only its hash.
+Unauthenticated. Succeeds when the email matches an enabled user. A new account is a member. Fails when the email is unknown. A disabled account fails and does not replace the session. A new login replaces the previous token, so an account has one session. The token lasts 12 hours. The database stores only its hash.
 
 Arguments:
 
 - `email` (`text`, required) — must already be in `users`.
 
-`user_type` is null, and `permissions` is empty, until an admin sets the type.
-
 Returns:
 
-- **200** — `token` (`text`), `user_id` (`uuid`), `user_type` (`text`, nullable), `permissions` (`text[]`), `expires_at` (`timestamptz`).
+- **200** — `token` (`text`), `user_id` (`uuid`), `user_type` (`text`), `permissions` (`text[]`), `expires_at` (`timestamptz`). A member's `permissions` is the member list.
 - **401** `unknown_email` — `error.code`, `error.message`.
 - **403** `account_disabled` — `error.code`, `error.message`. The account is disabled.
 
-Example call. This account has no user type yet.
+Example call. This account was just created, so it is a member.
 
 ```http
 POST /v1/sessions HTTP/1.1
@@ -526,8 +697,8 @@ Content-Type: application/json
 {
   "token": "example-session-token",
   "user_id": "5e6f7081-9999-4aaa-8bbb-222233334444",
-  "user_type": null,
-  "permissions": [],
+  "user_type": "member",
+  "permissions": ["view_own_requests"],
   "expires_at": "2026-11-26T06:00:00Z"
 }
 ```
@@ -573,7 +744,7 @@ Arguments:
 
 Returns:
 
-- **200** — `user_id` (`uuid`), `name` (`text`, nullable), `email` (`text`), `user_type` (`text`, nullable), `permissions` (`text[]`), `practice_name` (`text`, nullable), `timezone` (`text`, nullable), `patient_ids` (`uuid[]`). For a member, `user_id` is the patient id. `patient_ids` lists member account ids.
+- **200** — `user_id` (`uuid`), `name` (`text`), `email` (`text`), `user_type` (`text`), `permissions` (`text[]`), `practice_name` (`text`, nullable), `timezone` (`text`, nullable), `patient_ids` (`uuid[]`). For a member, `user_id` is the patient id. `patient_ids` lists member account ids.
 - **401** `session_invalid` — `error.code`, `error.message`.
 - **403** — `error.code`, `error.message`. The caller is neither this user nor a holder of `manage_permissions`.
 - **404** — `error.code`, `error.message`. Unknown `user_id`.
@@ -611,16 +782,15 @@ Content-Type: application/json
 
 `PUT /v1/users/{user_id}/permissions`
 
-Permission: `manage_permissions`. Sets this user's type and the links that type requires. The permission list itself comes from the `permissions` row for the type, not from this body. A member has no practice name, timezone, or patient list: the member's account id is the patient id. A member who has a coverage row stays a member.
+Permission: `manage_permissions`. Sets this user's type and the links that type requires. The permission list itself comes from the `permissions` row for the type, not from this body. Name and email are changed with [UpdateAccount](#updateaccount), not here. A member has no practice name, timezone, or patient list: the member's account id is the patient id. A member who has a coverage row stays a member. Each patient id is a member account that already has a coverage row.
 
 Arguments:
 
 - `user_id` (path, required) — the account to update.
 - `user_type` (`text`, required) — `member`, `officer`, `reviewer`, or `admin`.
-- `name` (`text`, required for `admin`, optional otherwise) — display name.
 - `practice_name` (`text`, required for `officer`) — must not be sent for the other types.
 - `timezone` (`text`, required for `officer`) — an IANA timezone. Must not be sent for the other types.
-- `patient_ids` (`uuid[]`, required for `officer` and `reviewer`) — member account ids. For an officer, members this office may submit for. For a reviewer, members they treat. Empty when a reviewer treats nobody. Must not be sent for `member` or `admin`.
+- `patient_ids` (`uuid[]`, required for `officer` and `reviewer`) — member account ids. For an officer, members this office may submit for. For a reviewer, members they treat. Empty when a reviewer treats nobody. Must not be sent for `member` or `admin`. Each id already has a coverage row.
 
 Returns:
 
@@ -629,7 +799,7 @@ Returns:
 - **401** `session_invalid` — `error.code`, `error.message`.
 - **403** — `error.code`, `error.message`. The caller lacks `manage_permissions`.
 - **404** — `error.code`, `error.message`. Unknown user, or a patient id that does not exist.
-- **409** `account_in_use` — `error.code`, `error.message`. This member has a coverage row, so the type stays `member`.
+- **409** `account_in_use` — `error.code`, `error.message`. This member has a coverage row, so the type stays `member`. A patient id with no coverage row also leaves the list unsaved.
 
 Example call:
 
@@ -641,7 +811,6 @@ Content-Type: application/json
 
 {
   "user_type": "officer",
-  "name": "Maine Orthopedics",
   "practice_name": "Maine Orthopedics",
   "timezone": "America/New_York",
   "patient_ids": [
@@ -764,7 +933,7 @@ Content-Type: application/json
 
 Storage. Base URL `http://gaia:8080`, reachable only inside the cluster. No ingress.
 
-Caller headers: `Authorization: Bearer <service-token>` and `X-Actor-Service: apollo` or `X-Actor-Service: milo`. The token selects the database role. `DeleteRows` removes a `patients` or `users` row for Apollo. No other table can be deleted. Filter values are query parameters, never concatenated into SQL text.
+Caller headers: `Authorization: Bearer <service-token>` and `X-Actor-Service: apollo` or `X-Actor-Service: milo`. The token selects the database role. `DeleteRows` removes a `patients`, `users`, or `patient_health_coverage` row for Apollo. Requests and workflow rows cannot be deleted. Filter values are query parameters, never concatenated into SQL text.
 
 Filter operators: `eq`, `neq`, `lt`, `lte`, `gt`, `gte`, `in`, `is_null`, `is_not_null`.
 
@@ -973,11 +1142,11 @@ Content-Type: application/json
 
 `POST /v1/rows/delete`
 
-Apollo only. Deletes `patients` or `users` rows chosen by filters. A request, workflow row, permission list, or coverage row cannot be deleted. Only an admin may delete a `users` row; Apollo checks the session before it calls this. A `users` row that still has a patient list, a coverage row, or that a request or workflow row names, is refused by the database.
+Apollo only. Deletes `patients`, `users`, or `patient_health_coverage` rows chosen by filters. A request, a workflow row, or a permission list cannot be deleted. Only an admin may delete a `users` row; Apollo checks the session before it calls this. A `users` row that a request or a workflow row names, whose own patient list is non-empty, or whose id is on another patient list, is refused by the database. [DeleteAccount](#deleteaccount) deletes the coverage row and then the account in one transaction, so a refused account delete leaves the coverage row.
 
 Arguments:
 
-- `table` (`text`, required) — `patients` or `users`.
+- `table` (`text`, required) — `patients`, `users`, or `patient_health_coverage`.
 - `filters` (array, required) — same shape as [SelectRows](#selectrows) filters. At least one filter is required.
 - `require_count` (`int`, optional) — when present, the number of deleted rows must equal it. A mismatch deletes nothing and returns 409 `row_count_mismatch`.
 
@@ -1024,7 +1193,7 @@ Arguments:
 
 - `operations` (array, required) — each object has `op` (`text`, required: `select`, `insert`, `update`, or `delete`) and the arguments of that operation. The operations run in order in one database transaction. A constraint failure or a `require_count` mismatch rolls the whole transaction back. The response is the per-operation results in order.
 
-[SubmitRequest](#submitrequest), a `decide` [UpdateRequest](#updaterequest), [SetPermissions](#setpermissions), [DeleteAccount](#deleteaccount), and expiry use this call.
+[SubmitRequest](#submitrequest), a `decide` [UpdateRequest](#updaterequest), [SetPermissions](#setpermissions), [DeleteAccount](#deleteaccount), and expiry use this call. [DeleteAccount](#deleteaccount) deletes the coverage row, then an empty patient list, then the account. A refused account delete rolls the coverage delete back.
 
 Returns:
 

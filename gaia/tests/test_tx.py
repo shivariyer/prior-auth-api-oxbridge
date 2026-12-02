@@ -42,10 +42,10 @@ INSERT INTO app.users (id, name, email, user_type, practice_name, timezone) VALU
   ('2b3c4d5e-6666-4777-8888-999900001111', 'Nurse Reviewer', 'reviewer-nurse@example.com', 'reviewer', NULL, NULL);
 
 INSERT INTO app.patient_health_coverage (
-  patient_id, health_plan_name, health_plan_id, coverage_start
+  patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end
 ) VALUES
-  ('6b9f1c2a-1111-4222-8333-444455556666', 'Oxbridge PPO', 'OXB-1001', '2020-01-01'),
-  ('7c0e2d3b-2222-4333-8444-555566667777', 'Oxbridge PPO', 'OXB-1002', '2020-01-01');
+  ('6b9f1c2a-1111-4222-8333-444455556666', 'Oxbridge PPO', 'OXB-1001', '2020-01-01', '2028-12-31'),
+  ('7c0e2d3b-2222-4333-8444-555566667777', 'Oxbridge PPO', 'OXB-1002', '2020-01-01', '2028-12-31');
 
 INSERT INTO app.patients (doctor_id, patient_ids) VALUES
   ('1a2b3c4d-5555-4666-8777-888899990000', ARRAY['6b9f1c2a-1111-4222-8333-444455556666']::uuid[]),

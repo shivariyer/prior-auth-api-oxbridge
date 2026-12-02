@@ -1,6 +1,7 @@
 """HTTP client for a running Apollo.
 
-CreateAccount and Login send no bearer token. The other calls send the caller's token.
+CreateAccount and Login send no bearer token unless CreateAccount is called
+by an admin. The other calls send the caller's token.
 """
 
 from __future__ import annotations
@@ -45,9 +46,52 @@ class ApolloClient:
         """Process check."""
         return self._request("GET", "/healthz", None)
 
-    def create_account(self, email: str) -> dict[str, Any]:
-        """Create an account. The server trims and lowercases ``email``."""
-        return self._request("POST", "/v1/accounts", {"email": email})
+    def create_account(
+        self,
+        name: str,
+        email: str,
+        token: str | None = None,
+        *,
+        user_type: str | None = None,
+        practice_name: str | None = None,
+        timezone: str | None = None,
+    ) -> dict[str, Any]:
+        """Create an account. Omitted ``user_type`` lets the server store ``member``."""
+        body: dict[str, Any] = {"name": name, "email": email}
+        if user_type is not None:
+            body["user_type"] = user_type
+        if practice_name is not None:
+            body["practice_name"] = practice_name
+        if timezone is not None:
+            body["timezone"] = timezone
+        return self._request("POST", "/v1/accounts", body, token=token)
+
+    def update_account(
+        self,
+        token: str,
+        user_id: str,
+        *,
+        name: str | None = None,
+        email: str | None = None,
+    ) -> dict[str, Any]:
+        """Change the name, the email, or both."""
+        body: dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
+        if email is not None:
+            body["email"] = email
+        path = "/v1/accounts/" + urllib.parse.quote(user_id, safe="")
+        return self._request("PATCH", path, body, token=token)
+
+    def set_coverage(self, token: str, user_id: str, coverage: dict[str, Any]) -> dict[str, Any]:
+        """Record a member's coverage."""
+        path = "/v1/accounts/" + urllib.parse.quote(user_id, safe="") + "/coverage"
+        return self._request("PUT", path, coverage, token=token)
+
+    def delete_coverage(self, token: str, user_id: str) -> None:
+        """Remove a member's coverage. The account stays."""
+        path = "/v1/accounts/" + urllib.parse.quote(user_id, safe="") + "/coverage"
+        self._request("DELETE", path, None, token=token, empty=True)
 
     def login(self, email: str) -> dict[str, Any]:
         """Log in. The plaintext token is in the response and is not sent again."""

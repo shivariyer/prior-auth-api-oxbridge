@@ -3,7 +3,7 @@
 -- PostgreSQL 16. Seed data is a later step, gated by seed.enabled.
 --
 -- Roles are NOLOGIN. The chart creates login users that inherit them.
---   apollo_svc writes users, permissions, and patients, and reads coverage.
+--   apollo_svc writes users, permissions, patients, and coverage.
 --   milo_svc writes requests and request_workflows, and reads coverage,
 --   patients, and the non-secret columns of users.
 --
@@ -155,7 +155,7 @@ $$;
 
 -- Extra coverage spans, used when the primary start and end are not enough.
 -- An empty array is valid. Each object has exactly the four keys, so a typo
--- in a key is not stored. A JSON null coverage_end means the span is open-ended.
+-- in a key is not stored. Every span has an end on or after its start.
 CREATE FUNCTION app.coverage_list_valid(spans jsonb) RETURNS boolean
 LANGUAGE plpgsql
 IMMUTABLE
@@ -192,10 +192,6 @@ BEGIN
     start_on := app.date_or_null(elem ->> 'coverage_start');
     IF plan_name IS NULL OR btrim(plan_name) = '' OR plan_id IS NULL OR btrim(plan_id) = '' OR start_on IS NULL THEN
       RETURN false;
-    END IF;
-    -- Open-ended span. A missing key is not the same thing and fails below.
-    IF jsonb_typeof(elem -> 'coverage_end') = 'null' THEN
-      CONTINUE;
     END IF;
     IF jsonb_typeof(elem -> 'coverage_end') IS DISTINCT FROM 'string' THEN
       RETURN false;
@@ -827,16 +823,17 @@ CREATE TABLE app.permissions (
   CONSTRAINT permissions_codes CHECK (app.permissions_known(permissions))
 );
 
--- An account is an email. user_type stays null until an admin sets it.
--- A member's account id is the patient id. practice_name and timezone belong
--- to an officer and are read from this row for filing and expiry. The token
--- columns are the one session: a new login replaces the hash. Milo is not
--- granted those three columns.
+-- An account is an email, a display name, and a user type. The type is
+-- member unless an admin chooses another one. A member's account id is the
+-- patient id. practice_name and timezone belong to an officer and are read
+-- from this row for filing and expiry. The token columns are the one
+-- session: a new login replaces the hash. Milo is not granted those three
+-- columns.
 CREATE TABLE app.users (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  name text,
+  name text NOT NULL,
   email public.citext NOT NULL,
-  user_type text REFERENCES app.permissions (user_type),
+  user_type text NOT NULL REFERENCES app.permissions (user_type),
   practice_name text,
   timezone text,
   token_hash text,
@@ -854,7 +851,8 @@ CREATE TABLE app.users (
     AND email::text = lower(btrim(email::text))
   ),
   CONSTRAINT users_token_hash_unique UNIQUE (token_hash),
-  CONSTRAINT users_name_present CHECK (name IS NULL OR char_length(btrim(name)) > 0),
+  CONSTRAINT users_name_present CHECK (char_length(btrim(name)) > 0),
+  CONSTRAINT users_user_type_present CHECK (char_length(btrim(user_type)) > 0),
   -- Logout sets session_revoked_at and leaves the hash in place until the next
   -- login replaces it, so revocation is not tied to the hash being null.
   CONSTRAINT users_session_pair CHECK ((token_hash IS NULL) = (token_expires_at IS NULL)),
@@ -872,23 +870,24 @@ CREATE TABLE app.users (
 );
 
 -- One row per member the plan covers. patient_id is that member's account id.
--- coverage_end null means the primary span is still open. coverage_list holds
--- any further spans. Whether a span covers a date of service is Milo's filing
--- rule: coverage can be valid on the day of filing and this row must remain
--- readable after that date has passed. The member's name stays on users.
+-- coverage_list holds any further spans. Whether a span covers a date of
+-- service is Milo's filing rule. Removing this row leaves the account and any
+-- request that names the member. Deleting the account removes this row in the
+-- same transaction, and only when that account delete succeeds. The member's
+-- name stays on users.
 CREATE TABLE app.patient_health_coverage (
   patient_id uuid PRIMARY KEY REFERENCES app.users (id) ON DELETE RESTRICT,
   health_plan_name text NOT NULL,
   health_plan_id text NOT NULL,
   coverage_start date NOT NULL,
-  coverage_end date,
+  coverage_end date NOT NULL,
   coverage_list jsonb NOT NULL DEFAULT '[]'::jsonb,
   CONSTRAINT patient_health_coverage_plan_id_unique UNIQUE (health_plan_id),
   CONSTRAINT coverage_names_present CHECK (
     char_length(btrim(health_plan_name)) > 0
     AND char_length(btrim(health_plan_id)) > 0
   ),
-  CONSTRAINT coverage_dates CHECK (coverage_end IS NULL OR coverage_end >= coverage_start),
+  CONSTRAINT coverage_dates CHECK (coverage_end >= coverage_start),
   CONSTRAINT coverage_list_valid CHECK (app.coverage_list_valid(coverage_list))
 );
 
@@ -907,7 +906,7 @@ CREATE TABLE app.patients (
 -- unique constraint. A request with no key is a normal submission from the UI.
 CREATE TABLE app.requests (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  patient_id uuid NOT NULL REFERENCES app.patient_health_coverage (patient_id) ON DELETE RESTRICT,
+  patient_id uuid NOT NULL REFERENCES app.users (id) ON DELETE RESTRICT,
   requester_id uuid NOT NULL REFERENCES app.users (id) ON DELETE RESTRICT,
   procedures jsonb NOT NULL,
   diagnosis text NOT NULL,
@@ -1063,6 +1062,31 @@ DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
 EXECUTE FUNCTION app.enforce_coverage();
 
+-- A member who is still on an officer or reviewer list cannot be deleted.
+-- patient_ids has no foreign key, so the check lives here. Coverage can be
+-- removed while the list still contains the id.
+CREATE FUNCTION app.reject_listed_user_delete() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = app, pg_catalog
+AS $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM app.patients AS p
+    WHERE OLD.id = ANY (p.patient_ids)
+  ) THEN
+    RAISE EXCEPTION 'this account is on a patient list'
+      USING ERRCODE = '23514', CONSTRAINT = 'users_on_patient_list';
+  END IF;
+  RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER users_on_patient_list
+BEFORE DELETE ON app.users
+FOR EACH ROW
+EXECUTE FUNCTION app.reject_listed_user_delete();
+
 -- ---------------------------------------------------------------------------
 -- Service roles. NOLOGIN: the chart creates password users that inherit these.
 -- Gaia sets the role from the service credential. A transaction uses one role
@@ -1087,7 +1111,7 @@ GRANT SELECT, INSERT, UPDATE ON
   app.permissions,
   app.patients
 TO apollo_svc;
-GRANT SELECT ON app.patient_health_coverage TO apollo_svc;
+GRANT SELECT, INSERT, UPDATE, DELETE ON app.patient_health_coverage TO apollo_svc;
 -- Changing an officer or reviewer into another role has to remove the list
 -- row. An account that has left is deleted by Apollo, after that list is gone.
 -- Requests and workflow rows stay undeletable for these roles and for the owner.

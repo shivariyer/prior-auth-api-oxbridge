@@ -2,7 +2,7 @@
 
     docker compose up --build
     python -m apollo.cli health
-    python -m apollo.cli create-account ada@example.com
+    python -m apollo.cli create-account "Ada Lovelace" ada@example.com
     python -m apollo.cli login ada@example.com
     python -m apollo.cli session --token "$APOLLO_SESSION"
     python -m apollo.cli logout --token "$APOLLO_SESSION"
@@ -59,7 +59,41 @@ def _run(args: argparse.Namespace, opener: Opener, out: TextIO) -> None:
         _emit(client.health(), out)
         return
     if args.command == "create-account":
-        _emit(client.create_account(args.email), out)
+        _emit(
+            client.create_account(
+                args.name,
+                args.email,
+                args.token,
+                user_type=args.user_type,
+                practice_name=args.practice_name,
+                timezone=args.timezone,
+            ),
+            out,
+        )
+        return
+    if args.command == "update-account":
+        _emit(
+            client.update_account(_session_token(args), args.user_id, name=args.name, email=args.email),
+            out,
+        )
+        return
+    if args.command == "set-coverage":
+        _emit(
+            client.set_coverage(
+                _session_token(args),
+                args.user_id,
+                {
+                    "health_plan_name": args.health_plan_name,
+                    "health_plan_id": args.health_plan_id,
+                    "coverage_start": args.coverage_start,
+                    "coverage_end": args.coverage_end,
+                },
+            ),
+            out,
+        )
+        return
+    if args.command == "delete-coverage":
+        client.delete_coverage(_session_token(args), args.user_id)
         return
     if args.command == "login":
         _emit(client.login(args.email), out)
@@ -94,8 +128,28 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--url", default=os.environ.get(URL_ENV) or _DEFAULT_URL)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("health", help="Check that the Apollo process is up.")
-    create = commands.add_parser("create-account", help="Create an account from an email address.")
+    create = commands.add_parser("create-account", help="Create a member account.")
+    create.add_argument("name")
     create.add_argument("email")
+    create.add_argument("--user-type", help="Admin only. Omitted means member.")
+    create.add_argument("--practice-name", help="Required when the type is officer.")
+    create.add_argument("--timezone", help="IANA timezone. Required when the type is officer.")
+    create.add_argument("--token", help="Admin session. Omit it to register without a session.")
+    update = commands.add_parser("update-account", help="Change an account name or email.")
+    update.add_argument("user_id")
+    update.add_argument("--name")
+    update.add_argument("--email")
+    update.add_argument("--token", help="Defaults to APOLLO_SESSION.")
+    coverage = commands.add_parser("set-coverage", help="Record a member's coverage.")
+    coverage.add_argument("user_id")
+    coverage.add_argument("--health-plan-name", required=True)
+    coverage.add_argument("--health-plan-id", required=True)
+    coverage.add_argument("--coverage-start", required=True)
+    coverage.add_argument("--coverage-end", required=True)
+    coverage.add_argument("--token", help="Defaults to APOLLO_SESSION.")
+    remove_coverage = commands.add_parser("delete-coverage", help="Remove a member's coverage.")
+    remove_coverage.add_argument("user_id")
+    remove_coverage.add_argument("--token", help="Defaults to APOLLO_SESSION.")
     session = commands.add_parser("login", help="Log in with an email address. Prints the token once.")
     session.add_argument("email")
     current = commands.add_parser("session", help="Resolve a bearer token.")

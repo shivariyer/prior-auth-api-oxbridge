@@ -3,9 +3,9 @@
 ## users
 
 - `id` (`uuid`, primary key) — Account id. Login fails when the email is not in this table.
-- `name` (`text`, nullable) — Display name. For a member, this is the patient's name. Null until an admin sets it.
-- `email` (`citext`, unique, required) — Login address, stored trimmed and lowercased.
-- `user_type` (`text`, nullable) — `member`, `officer`, `reviewer`, or `admin`. Null until an admin sets it. A member's account id is the patient id.
+- `name` (`text`, required) — Display name. Blank is refused. For a member, this is the patient's name. CreateAccount stores it. The account or an admin can change it.
+- `email` (`citext`, unique, required) — Login address, stored trimmed and lowercased. Two addresses that differ only by case are the same address.
+- `user_type` (`text`, required) — References `permissions`. CreateAccount stores `member`, unless an admin chooses another type. An admin can change it later. A member's account id is the patient id.
 - `practice_name` (`text`, nullable) — Officer only. The practice name shown for that officer's requests.
 - `timezone` (`text`, nullable) — Officer only. IANA timezone. SubmitRequest and expiry use the requester's current value.
 - `token_hash` (`text`, unique, nullable) — Hash of the current bearer token. One session per account.
@@ -21,26 +21,26 @@
 
 ## patient_health_coverage
 
-- `patient_id` (`uuid`, primary key) — The member's account id. References `users`. A coverage row belongs to a member.
+- `patient_id` (`uuid`, primary key) — The member's account id. References `users`. A coverage row belongs to a member. Removing the row leaves the account. Deleting the account removes this row in the same transaction, and only when that account delete succeeds.
 - `health_plan_name` (`text`, required) — Name of the plan on the primary coverage span.
 - `health_plan_id` (`text`, unique, required) — Plan member id shown to the office.
 - `coverage_start` (`date`, required) — First day the primary span covers.
-- `coverage_end` (`date`, nullable) — Last day the primary span covers. Null means open-ended.
+- `coverage_end` (`date`, required) — Last day the primary span covers. On or after `coverage_start`.
 - `coverage_list` (`jsonb`, required) — Extra spans when the primary start and end are not enough. Empty array when there are none. Each object has:
   - `health_plan_name` (`text`) — Name of the plan on this span.
   - `health_plan_id` (`text`) — Plan member id for this span.
   - `coverage_start` (`date`) — First day this span covers.
-  - `coverage_end` (`date`, nullable) — Last day this span covers. Null means open-ended.
+  - `coverage_end` (`date`) — Last day this span covers. On or after this span's `coverage_start`.
 
 ## patients
 
 - `doctor_id` (`uuid`, primary key) — The officer or reviewer. References `users`. The name is that account's `name`. Members and admins have no row.
-- `patient_ids` (`uuid[]`, required) — Member account ids. Officer: members this office may submit for. Reviewer: members this reviewer treats and must not review.
+- `patient_ids` (`uuid[]`, required) — Member account ids. Officer: members this office may submit for. Reviewer: members this reviewer treats and must not review. Saving a list requires a coverage row for each id. A list that already contains a member keeps that id after the coverage row is removed. The next save of that list needs the coverage row back, or that id taken off the list. An account that appears in any list cannot be deleted.
 
 ## requests
 
 - `id` (`uuid`, primary key) — Authorization request id. Written only after the filing rules pass.
-- `patient_id` (`uuid`, required) — The member's account id. References `patient_health_coverage`.
+- `patient_id` (`uuid`, required) — The member's account id. References `users`. The account cannot be deleted while a request names it. Removing the coverage row leaves the request.
 - `requester_id` (`uuid`, required) — The officer who submitted. References `users`. Practice name and timezone are read from this account.
 - `procedures` (`jsonb`, required) — One object per procedure:
   - `line_number` (`int`) — Starts at 1. Unique inside the array.
