@@ -10,7 +10,8 @@ change or remove that plan.
 whether that account can log in. ``POST /v1/sessions`` logs in.
 ``GET /v1/sessions/current`` resolves the end-user bearer token, and
 ``DELETE`` revokes it. ``GET /v1/users/{user_id}/permissions`` reads one
-account. Logs record the method, path, status, and error code. They do not
+account. ``PUT`` on that path sets its type and the links that type requires.
+Logs record the method, path, status, and error code. They do not
 record emails, tokens, or request bodies.
 """
 
@@ -41,7 +42,7 @@ from apollo.accounts import (
     update_account,
     update_coverage,
 )
-from apollo.sessions import get_permissions, login, logout, new_token, resolve_session, utcnow
+from apollo.sessions import get_permissions, login, logout, new_token, resolve_session, set_permissions, utcnow
 
 logger = logging.getLogger("apollo.http")
 
@@ -227,14 +228,27 @@ class App:
             return logout(self.gaia, _header(environ, "AUTHORIZATION"), now=self.clock())
         user_id = _USER_PERMISSIONS.fullmatch(path)
         if user_id is not None:
-            if method != "GET":
-                return failure(405, "method_not_allowed", "The method is not allowed for this route.")
-            return get_permissions(
-                self.gaia,
-                _header(environ, "AUTHORIZATION"),
-                user_id.group(1).lower(),
-                now=self.clock(),
-            )
+            account_id = user_id.group(1).lower()
+            if method == "GET":
+                return get_permissions(
+                    self.gaia,
+                    _header(environ, "AUTHORIZATION"),
+                    account_id,
+                    now=self.clock(),
+                )
+            if method == "PUT":
+                try:
+                    body = _json_body(environ)
+                except _BadRequest as exc:
+                    return failure(400, "invalid_permissions", str(exc))
+                return set_permissions(
+                    self.gaia,
+                    _header(environ, "AUTHORIZATION"),
+                    account_id,
+                    body,
+                    now=self.clock(),
+                )
+            return failure(405, "method_not_allowed", "The method is not allowed for this route.")
         if path in _PATHS:
             return failure(405, "method_not_allowed", "The method is not allowed for this route.")
         return failure(404, "not_found", "The route does not exist.")

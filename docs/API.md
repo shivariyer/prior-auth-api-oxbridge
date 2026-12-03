@@ -641,7 +641,7 @@ Content-Type: application/json
 
 `DELETE /v1/accounts/{user_id}/coverage/{coverage_id}`
 
-The caller is that member, or an admin. Deletes that one plan and leaves the account and the member's other plans. A request that names the member stays. An officer or reviewer list that contains the member keeps that id. The next save of such a list needs at least one coverage row for that member, or that id taken off the list.
+The caller is that member, or an admin. Deletes that one plan and leaves the account and the member's other plans. A request that names the member stays. An officer or reviewer list that contains the member keeps that id.
 
 Deleting the primary plan while another plan exists is **409** `primary_coverage`. The caller first marks another plan as primary with [UpdateCoverage](#updatecoverage), then deletes this one. Deleting the member's only plan leaves the member with no coverage. Deleting a plan that is not primary leaves the current primary in place.
 
@@ -860,7 +860,7 @@ Content-Type: application/json
 
 `PUT /v1/users/{user_id}/permissions`
 
-Permission: `manage_permissions`. Sets this user's type and the links that type requires. The permission list itself comes from the `permissions` row for the type, not from this body. Name and email are changed with [UpdateAccount](#updateaccount), not here. A member has no practice name, timezone, or patient list: the member's account id is the patient id. A member who has a coverage row stays a member. Each patient id is a member account that already has at least one coverage row.
+Permission: `manage_permissions`. Sets this user's type and the links that type requires. The permission list itself comes from the `permissions` row for the type, not from this body. Name and email are changed with [UpdateAccount](#updateaccount), not here. A member has no practice name, timezone, or patient list: the member's account id is the patient id. A member who has a coverage row stays a member. Each patient id is a member account. Coverage is not required.
 
 Arguments:
 
@@ -868,7 +868,7 @@ Arguments:
 - `user_type` (`text`, required) — `member`, `officer`, `reviewer`, or `admin`.
 - `practice_name` (`text`, required for `officer`) — must not be sent for the other types.
 - `timezone` (`text`, required for `officer`) — an IANA timezone. Must not be sent for the other types.
-- `patient_ids` (`uuid[]`, required for `officer` and `reviewer`) — member account ids. For an officer, members this office may submit for. For a reviewer, members they treat. Empty when a reviewer treats nobody. Must not be sent for `member` or `admin`. Each id already has at least one coverage row.
+- `patient_ids` (`uuid[]`, required for `officer` and `reviewer`) — member account ids. For an officer, members this office may submit for. For a reviewer, members they treat. Empty when a reviewer treats nobody. Must not be sent for `member` or `admin`. Coverage is not required.
 
 Returns:
 
@@ -877,7 +877,7 @@ Returns:
 - **401** `session_invalid` — `error.code`, `error.message`.
 - **403** — `error.code`, `error.message`. The caller lacks `manage_permissions`.
 - **404** — `error.code`, `error.message`. Unknown user, or a patient id that does not exist.
-- **409** `account_in_use` — `error.code`, `error.message`. This member has a coverage row, so the type stays `member`. A patient id with no coverage row also leaves the list unsaved.
+- **409** `account_in_use` — `error.code`, `error.message`. This member has a coverage row, so the type stays `member`.
 
 Example call:
 

@@ -140,6 +140,11 @@ class ApolloClient:
         path = "/v1/users/" + urllib.parse.quote(user_id, safe="") + "/permissions"
         return self._request("GET", path, None, token=token)
 
+    def set_permissions(self, token: str, user_id: str, permissions: dict[str, Any]) -> dict[str, Any]:
+        """Set an account's type and the links that type requires."""
+        path = "/v1/users/" + urllib.parse.quote(user_id, safe="") + "/permissions"
+        return self._request("PUT", path, permissions, token=token)
+
     def _request(
         self,
         method: str,

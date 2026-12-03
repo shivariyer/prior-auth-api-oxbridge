@@ -7,6 +7,7 @@
     python -m apollo.cli session --token "$APOLLO_SESSION"
     python -m apollo.cli logout --token "$APOLLO_SESSION"
     python -m apollo.cli permissions "$USER_ID" --token "$APOLLO_SESSION"
+    python -m apollo.cli set-permissions "$USER_ID" --user-type reviewer --token "$APOLLO_SESSION"
     python -m apollo.cli delete-account "$USER_ID" --token "$APOLLO_SESSION"
     python -m apollo.cli disable "$USER_ID" --token "$APOLLO_SESSION"
     python -m apollo.cli enable "$USER_ID" --token "$APOLLO_SESSION"
@@ -124,6 +125,16 @@ def _run(args: argparse.Namespace, opener: Opener, out: TextIO) -> None:
     if args.command == "permissions":
         _emit(client.get_permissions(_session_token(args), args.user_id), out)
         return
+    if args.command == "set-permissions":
+        permissions: dict[str, object] = {"user_type": args.user_type}
+        if args.user_type == "officer":
+            permissions["practice_name"] = args.practice_name
+            permissions["timezone"] = args.timezone
+            permissions["patient_ids"] = args.patient_id
+        elif args.user_type == "reviewer":
+            permissions["patient_ids"] = args.patient_id
+        _emit(client.set_permissions(_session_token(args), args.user_id, permissions), out)
+        return
     if args.command == "delete-account":
         client.delete_account(_session_token(args), args.user_id)
         return
@@ -189,6 +200,13 @@ def _parser() -> argparse.ArgumentParser:
     permissions = commands.add_parser("permissions", help="Read one account.")
     permissions.add_argument("user_id")
     permissions.add_argument("--token", help="Defaults to APOLLO_SESSION.")
+    set_type = commands.add_parser("set-permissions", help="Set an account type and its links.")
+    set_type.add_argument("user_id")
+    set_type.add_argument("--user-type", required=True)
+    set_type.add_argument("--practice-name")
+    set_type.add_argument("--timezone")
+    set_type.add_argument("--patient-id", action="append", default=[])
+    set_type.add_argument("--token", help="Defaults to APOLLO_SESSION.")
     delete = commands.add_parser("delete-account", help="Delete an account.")
     delete.add_argument("user_id")
     delete.add_argument("--token", help="Defaults to APOLLO_SESSION.")

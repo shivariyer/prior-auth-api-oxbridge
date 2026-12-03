@@ -143,6 +143,22 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(seen[0].get_header("Authorization"), "Bearer example-session-token")
         self.assertIsNone(seen[0].data)
 
+    def test_set_permissions_puts_the_type_and_its_links(self) -> None:
+        seen: list[Any] = []
+        user_id = "1a2b3c4d-5555-4666-8777-888899990000"
+
+        def opener(request: Any, timeout: int = 30) -> _Response:
+            seen.append(request)
+            return _Response(200, {"user_id": user_id, "user_type": "reviewer", "patient_ids": []})
+
+        body = {"user_type": "reviewer", "patient_ids": []}
+        result = ApolloClient("http://apollo:8081", opener).set_permissions("example-session-token", user_id, body)
+        self.assertEqual(result["user_type"], "reviewer")
+        self.assertEqual(seen[0].get_method(), "PUT")
+        self.assertEqual(seen[0].full_url, f"http://apollo:8081/v1/users/{user_id}/permissions")
+        self.assertEqual(json.loads(seen[0].data.decode()), body)
+        self.assertEqual(seen[0].get_header("Authorization"), "Bearer example-session-token")
+
     def test_disable_and_enable_post_with_the_bearer_token_and_an_empty_body(self) -> None:
         seen: list[Any] = []
 

@@ -35,7 +35,7 @@ A member has one row per health plan. One of those rows is the primary plan. The
 ## patients
 
 - `doctor_id` (`uuid`, primary key) — The officer or reviewer. References `users`. The name is that account's `name`. Members and admins have no row.
-- `patient_ids` (`uuid[]`, required) — Member account ids. Officer: members this office may submit for. Reviewer: members this reviewer treats and must not review. Saving a list requires at least one coverage row for each id. A list that already contains a member keeps that id after a plan is removed. The next save of that list needs a coverage row back, or that id taken off the list. An account that appears in any list cannot be deleted.
+- `patient_ids` (`uuid[]`, required) — Member account ids. Officer: members this office may submit for. Reviewer: members this reviewer treats and must not review. Each id is a member account. Coverage is not required. An account that appears in any list cannot be deleted.
 
 ## requests
 

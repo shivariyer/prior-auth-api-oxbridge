@@ -1,4 +1,4 @@
-"""Log in, resolve a session, and read an account.
+"""Log in, resolve a session, and read or replace an account's permissions.
 
 Login is unauthenticated. A known email, including an account with no user
 type, replaces the previous session. The database stores the SHA-256 hash,
@@ -13,12 +13,15 @@ leaves the hash in place until the next login. A missing, revoked, or expired
 token is the same refusal. A disabled account is refused while the row stays.
 
 GetPermissions returns that same account body for the caller, or for another
-account when the caller holds ``manage_permissions``.
+account when the caller holds ``manage_permissions``. SetPermissions replaces
+the type and the links that type requires. The permission list is the one
+stored for the type.
 """
 
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -28,6 +31,19 @@ from gaia.client import GaiaClient, GaiaError
 from apollo.accounts import failure, submitted_email
 
 _SESSION = timedelta(hours=12)
+_TYPES = frozenset({"member", "officer", "reviewer", "admin"})
+_PERMISSION_FIELDS = frozenset({"user_type", "practice_name", "timezone", "patient_ids"})
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_PERMISSION_ERRORS = {
+    "coverage_member": (409, "account_in_use", "This member has a coverage row, so the type stays member."),
+    "patients_are_members": (400, "invalid_permissions", "Each patient is a member account."),
+    "users_user_type_fkey": (400, "invalid_permissions", "Choose a user type."),
+    "users_user_type_present": (400, "invalid_permissions", "Choose a user type."),
+    "users_timezone_iana": (400, "invalid_permissions", "Enter an IANA timezone."),
+    "users_type_fields": (400, "invalid_permissions", "Enter the links this user type uses."),
+    "patients_user_type": (400, "invalid_permissions", "Enter the links this user type uses."),
+    "patients_patient_ids": (400, "invalid_permissions", "Enter the patient list for this user type."),
+}
 
 
 def utcnow() -> datetime:
@@ -124,6 +140,58 @@ def get_permissions(
     if "manage_permissions" not in codes:
         return failure(403, "permission_denied", "You cannot view this account.")
     return _profile(gaia, target)
+
+
+def set_permissions(
+    gaia: GaiaClient,
+    authorization: str | None,
+    user_id: str,
+    body: object,
+    *,
+    now: datetime,
+) -> tuple[int, dict[str, Any]]:
+    """Set the account's type and the links that type requires.
+
+    The permission list is read from the type. A member who has coverage stays
+    a member. Leaving officer or reviewer removes that account's patient list
+    in the same transaction.
+    """
+    caller = _session_user(gaia, authorization, now)
+    if isinstance(caller, tuple):
+        return caller
+    codes = _permissions(gaia, caller["user_type"])
+    if isinstance(codes, tuple):
+        return codes
+    if "manage_permissions" not in codes:
+        return failure(403, "permission_denied", "You cannot change permissions for this account.")
+    fields = _permission_fields(body)
+    if isinstance(fields, tuple):
+        return fields
+    target = _user_by_id(gaia, user_id)
+    if isinstance(target, tuple):
+        return target
+    if fields["user_type"] != "member":
+        covered = _has_coverage(gaia, user_id)
+        if isinstance(covered, tuple):
+            return covered
+        if covered:
+            return failure(409, "account_in_use", "This member has a coverage row, so the type stays member.")
+    patient_ids = fields["patient_ids"]
+    if patient_ids:
+        known = _known_patients(gaia, patient_ids)
+        if isinstance(known, tuple):
+            return known
+    current_patients = _patients_row(gaia, user_id)
+    if isinstance(current_patients, tuple):
+        return current_patients
+    try:
+        gaia.transaction(_permission_writes(user_id, fields, current_patients is not None))
+    except GaiaError as exc:
+        return _permission_error(exc)
+    stored = _user_by_id(gaia, user_id)
+    if isinstance(stored, tuple):
+        return stored
+    return _profile(gaia, stored)
 
 
 def logout(gaia: GaiaClient, authorization: str | None, *, now: datetime) -> tuple[int, dict[str, Any] | None]:
@@ -308,6 +376,193 @@ def _open_session(row: dict[str, Any], now: datetime) -> bool:
         return False
     expires = _timestamp(row.get("token_expires_at"))
     return expires is not None and now.astimezone(timezone.utc) < expires
+
+
+def _permission_fields(body: object) -> dict[str, Any] | tuple[int, dict[str, Any]]:
+    if not isinstance(body, dict):
+        return failure(400, "invalid_permissions", "The request body must be an object.")
+    unexpected = set(body) - _PERMISSION_FIELDS
+    if unexpected:
+        return failure(400, "invalid_permissions", f"unexpected field {sorted(unexpected)[0]}")
+    raw_type = body.get("user_type")
+    if not isinstance(raw_type, str) or raw_type.strip() not in _TYPES:
+        return failure(400, "invalid_permissions", "Choose a user type.")
+    user_type = raw_type.strip()
+    if user_type == "officer":
+        practice_name = _present_text(body.get("practice_name")) if "practice_name" in body else None
+        if practice_name is None:
+            return failure(400, "invalid_permissions", "Enter a practice name.")
+        timezone_name = _present_text(body.get("timezone")) if "timezone" in body else None
+        if timezone_name is None:
+            return failure(400, "invalid_permissions", "Enter an IANA timezone.")
+        if "patient_ids" not in body:
+            return failure(400, "invalid_permissions", "Enter the patient list for this user type.")
+        patient_ids = _patient_id_list(body.get("patient_ids"))
+        if isinstance(patient_ids, tuple):
+            return patient_ids
+        return {
+            "user_type": user_type,
+            "practice_name": practice_name,
+            "timezone": timezone_name,
+            "patient_ids": patient_ids,
+        }
+    if "practice_name" in body or "timezone" in body:
+        return failure(400, "invalid_permissions", "Only an officer has a practice name and a timezone.")
+    if user_type == "reviewer":
+        if "patient_ids" not in body:
+            return failure(400, "invalid_permissions", "Enter the patient list for this user type.")
+        patient_ids = _patient_id_list(body.get("patient_ids"))
+        if isinstance(patient_ids, tuple):
+            return patient_ids
+        return {"user_type": user_type, "practice_name": None, "timezone": None, "patient_ids": patient_ids}
+    if "patient_ids" in body:
+        return failure(400, "invalid_permissions", "A member or an admin has no patient list.")
+    return {"user_type": user_type, "practice_name": None, "timezone": None, "patient_ids": None}
+
+
+def _patient_id_list(raw: object) -> list[str] | tuple[int, dict[str, Any]]:
+    if not isinstance(raw, list):
+        return failure(400, "invalid_permissions", "Enter the patient list for this user type.")
+    patient_ids: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            return failure(400, "invalid_permissions", "Enter the patient list for this user type.")
+        patient_id = item.strip().lower()
+        if _UUID.fullmatch(patient_id) is None or patient_id in seen:
+            return failure(400, "invalid_permissions", "Enter the patient list for this user type.")
+        seen.add(patient_id)
+        patient_ids.append(patient_id)
+    return patient_ids
+
+
+def _present_text(raw: object) -> str | None:
+    if not isinstance(raw, str) or raw.strip() == "":
+        return None
+    return raw.strip()
+
+
+def _has_coverage(gaia: GaiaClient, user_id: str) -> bool | tuple[int, dict[str, Any]]:
+    try:
+        found = gaia.select(
+            {
+                "table": "patient_health_coverage",
+                "columns": ["patient_id"],
+                "filters": [{"column": "patient_id", "op": "eq", "value": user_id}],
+                "limit": 1,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    rows = _rows(found)
+    if rows is None:
+        return failure(500, "internal_error", "The request could not be completed.")
+    return bool(rows)
+
+
+def _known_patients(gaia: GaiaClient, patient_ids: list[str]) -> None | tuple[int, dict[str, Any]]:
+    try:
+        found = gaia.select(
+            {
+                "table": "users",
+                "columns": ["id", "user_type"],
+                "filters": [{"column": "id", "op": "in", "value": patient_ids}],
+                "limit": 500,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    rows = _rows(found)
+    if rows is None:
+        return failure(500, "internal_error", "The request could not be completed.")
+    types: dict[str, str] = {}
+    for row in rows:
+        patient_id = row.get("id")
+        user_type = row.get("user_type")
+        if not isinstance(patient_id, str) or not isinstance(user_type, str):
+            return failure(500, "internal_error", "The request could not be completed.")
+        types[patient_id.lower()] = user_type
+    if set(patient_ids) - set(types):
+        return failure(404, "unknown_user", "This patient does not exist.")
+    if any(types[patient_id] != "member" for patient_id in patient_ids):
+        return failure(400, "invalid_permissions", "Each patient is a member account.")
+    return None
+
+
+def _patients_row(gaia: GaiaClient, user_id: str) -> list[str] | None | tuple[int, dict[str, Any]]:
+    try:
+        found = gaia.select(
+            {
+                "table": "patients",
+                "columns": ["patient_ids"],
+                "filters": [{"column": "doctor_id", "op": "eq", "value": user_id}],
+                "limit": 1,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    rows = _rows(found)
+    if rows is None or len(rows) > 1:
+        return failure(500, "internal_error", "The request could not be completed.")
+    if not rows:
+        return None
+    patient_ids = rows[0].get("patient_ids")
+    if not isinstance(patient_ids, list) or not all(isinstance(patient_id, str) for patient_id in patient_ids):
+        return failure(500, "internal_error", "The request could not be completed.")
+    return patient_ids
+
+
+def _permission_writes(user_id: str, fields: dict[str, Any], has_list: bool) -> list[dict[str, Any]]:
+    operations: list[dict[str, Any]] = [
+        {
+            "op": "update",
+            "table": "users",
+            "filters": [{"column": "id", "op": "eq", "value": user_id}],
+            "set": {
+                "user_type": fields["user_type"],
+                "practice_name": fields["practice_name"],
+                "timezone": fields["timezone"],
+            },
+            "require_count": 1,
+        }
+    ]
+    patient_ids = fields["patient_ids"]
+    if patient_ids is not None and not has_list:
+        operations.append(
+            {
+                "op": "insert",
+                "table": "patients",
+                "rows": [{"doctor_id": user_id, "patient_ids": patient_ids}],
+            }
+        )
+    elif patient_ids is not None:
+        operations.append(
+            {
+                "op": "update",
+                "table": "patients",
+                "filters": [{"column": "doctor_id", "op": "eq", "value": user_id}],
+                "set": {"patient_ids": patient_ids},
+                "require_count": 1,
+            }
+        )
+    elif has_list:
+        operations.append(
+            {
+                "op": "delete",
+                "table": "patients",
+                "filters": [{"column": "doctor_id", "op": "eq", "value": user_id}],
+                "require_count": 1,
+            }
+        )
+    return operations
+
+
+def _permission_error(exc: GaiaError) -> tuple[int, dict[str, Any]]:
+    mapped = _PERMISSION_ERRORS.get(exc.constraint or "")
+    if exc.status == 409 and exc.code == "constraint_violation" and mapped is not None:
+        status, code, message = mapped
+        return failure(status, code, message)
+    return failure(500, "internal_error", "The request could not be completed.")
 
 
 def _patient_ids(gaia: GaiaClient, user_id: str) -> list[str] | tuple[int, dict[str, Any]]:

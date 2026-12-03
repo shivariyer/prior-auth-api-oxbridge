@@ -767,11 +767,12 @@ BEGIN
     SELECT 1
     FROM unnest(row_patients) AS pid
     WHERE NOT EXISTS (
-      SELECT 1 FROM app.patient_health_coverage AS c WHERE c.patient_id = pid
+      SELECT 1 FROM app.users AS member
+      WHERE member.id = pid AND member.user_type = 'member'
     )
   ) THEN
-    RAISE EXCEPTION 'patient_ids must reference coverage rows'
-      USING ERRCODE = '23514', CONSTRAINT = 'patients_patients_exist';
+    RAISE EXCEPTION 'patient_ids must be member accounts'
+      USING ERRCODE = '23514', CONSTRAINT = 'patients_are_members';
   END IF;
   RETURN NULL;
 END;

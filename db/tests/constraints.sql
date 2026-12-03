@@ -474,13 +474,21 @@ SELECT pg_temp.assert_fails(
 );
 
 SELECT pg_temp.assert_fails(
-  'every patient on a list has coverage',
+  'every patient on a list is a member',
   ARRAY[$$UPDATE app.patients
       SET patient_ids = ARRAY['00000000-0000-4000-8000-000000000099']::uuid[]
     WHERE doctor_id = '2b3c4d5e-6666-4777-8888-999900001111'$$],
   '23514',
-  'patients_patients_exist'
+  'patients_are_members'
 );
+
+SELECT pg_temp.assert_ok('a member without coverage can be on a list', ARRAY[
+  $$INSERT INTO app.users (id, name, email, user_type)
+    VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa46', 'Listed Member', 'listed@example.com', 'member')$$,
+  $$UPDATE app.patients
+      SET patient_ids = ARRAY['aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa46']::uuid[]
+    WHERE doctor_id = '2b3c4d5e-6666-4777-8888-999900001111'$$
+]);
 
 SELECT pg_temp.assert_fails(
   'coverage end is required',

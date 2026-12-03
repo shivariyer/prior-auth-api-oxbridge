@@ -208,6 +208,50 @@ class CliTest(unittest.TestCase):
         self.assertEqual(missing_code, 2)
         self.assertEqual(missing, "missing APOLLO_SESSION\n")
 
+    def test_set_permissions_sends_the_type_and_the_patient_list(self) -> None:
+        seen: dict[str, Any] = {}
+        user_id = "1a2b3c4d-5555-4666-8777-888899990000"
+        patient_id = "6b9f1c2a-1111-4222-8333-444455556666"
+
+        def opener(request: Any, timeout: int = 30) -> _Response:
+            seen["url"] = request.full_url
+            seen["method"] = request.get_method()
+            seen["body"] = json.loads(request.data.decode())
+            seen["authorization"] = request.get_header("Authorization")
+            return _Response(200, {"user_id": user_id, "user_type": "officer", "patient_ids": [patient_id]})
+
+        stdout, code = _run(
+            [
+                "set-permissions",
+                user_id,
+                "--user-type",
+                "officer",
+                "--practice-name",
+                "Maine Orthopedics",
+                "--timezone",
+                "America/New_York",
+                "--patient-id",
+                patient_id,
+                "--token",
+                "example-session-token",
+            ],
+            opener=opener,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)["user_type"], "officer")
+        self.assertNotIn("example-session-token", stdout)
+        self.assertEqual(seen["method"], "PUT")
+        self.assertEqual(seen["url"], f"http://127.0.0.1:8081/v1/users/{user_id}/permissions")
+        self.assertEqual(
+            seen["body"],
+            {
+                "user_type": "officer",
+                "practice_name": "Maine Orthopedics",
+                "timezone": "America/New_York",
+                "patient_ids": [patient_id],
+            },
+        )
+
     def test_disable_and_enable_print_nothing(self) -> None:
         seen: list[dict[str, Any]] = []
         user_id = "5e6f7081-9999-4aaa-8bbb-222233334444"
