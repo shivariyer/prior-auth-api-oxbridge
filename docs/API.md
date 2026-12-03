@@ -68,14 +68,14 @@ Returns:
   - `approval_status` (`text`) — `pending`
   - `procedures` (array) — `line_number`, `code`, `code_system`, `units`, `decision` (`pending`)
   - `patient_id` (`uuid`) — the member's account id.
-  - `health_plan_id` (`text`, nullable) — the member's primary plan id when that plan contains the date of service. Null when it does not, or when the member has no plan.
+  - `health_plan_id` (`text`, nullable) — the plan id read from the coverage row stored on the request. That row is the primary plan when it contains the date of service, otherwise the one non-primary plan that contains the date. Null when no plan contains the date, when more than one non-primary plan does, or when the stored coverage row was later removed.
+  - `coverage_note` (`text`, nullable) — stored on the request. Set when a non-primary plan was used, or when more than one non-primary plan contains the date and the office must choose. Null when the primary plan was stored, or when no plan contains the date.
   - `patient_name` (`text`) — the member's account name.
   - `practice_name` (`text`) — the requester's practice name.
   - `requester_notes` (`text`, nullable)
   - `created_at` (`timestamptz`)
 - **422** `submission_invalid` — `error.code`, `error.message`, and `error.issues`. Each issue has `field`, `code`, and `message`. Every applicable code is included:
   - `patient_not_linked` — the patient is not on this office's list.
-  - `coverage_inactive` — the member has no plan whose start and end contain the date of service.
   - `date_of_service_in_the_past` — the date is before today in the officer's timezone.
   - `date_of_service_too_far` — the date is more than 365 days after today in that timezone.
   - `diagnosis_invalid` — the value is not an ICD-10 shape, for example `M54.5`.
@@ -128,6 +128,7 @@ Content-Type: application/json
   ],
   "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
   "health_plan_id": "OXB-1001",
+  "coverage_note": null,
   "patient_name": "Alex Rivera",
   "practice_name": "Maine Orthopedics",
   "requester_notes": "Low back pain, conservative care completed.",
@@ -165,7 +166,7 @@ Returns:
 
 - **200** — one request when `id` is set. `{ "requests": [ ... ] }` when it is not. The list omits `events`. While a request is `pending` or `expired`, every procedure `decision` is `pending` and `denial_reason` is absent.
   - **Member** — `id` (`uuid`), `date_of_service` (`date`), `diagnosis` (`text`), `approval_status` (`text`), `procedures` (array of `line_number`, `code`, `code_system`, `units`, `decision`).
-  - **Officer** — the member fields, plus `patient_id` (`uuid`, the member's account id), `health_plan_id` (`text`, nullable; the primary plan id when that plan contains the date of service, otherwise null), `patient_name` (`text`, that member's account name), `practice_name` (`text`, the requester's practice name), `requester_notes` (`text`, nullable), `created_at` (`timestamptz`).
+  - **Officer** — the member fields, plus `patient_id` (`uuid`, the member's account id), `health_plan_id` (`text`, nullable; chosen the same way as [SubmitRequest](#submitrequest)), `coverage_note` (`text`, nullable), `patient_name` (`text`, that member's account name), `practice_name` (`text`, the requester's practice name), `requester_notes` (`text`, nullable), `created_at` (`timestamptz`).
   - **Reviewer** — the officer fields, plus `assigned_to` (`uuid`, nullable), `assigned_date` (`timestamptz`, nullable), `last_reviewed_by` (`uuid`, nullable), `last_reviewed_at` (`timestamptz`, nullable), and `denial_reason` (`text`, nullable) on each procedure.
   - **Caller with `view_audit`** — the reviewer fields, and on a single request only, `events` (array), oldest first. Each event has `action` (`text`: `submitted`, `picked_up`, `reassigned`, `decided`, or `expired`), `actor_kind` (`text`: `user` or `system`), `actor_user_id` (`uuid`, nullable; null on the system `expired` step), `at` (`timestamptz`), `assigned_to` (`uuid`, nullable), `outcome` (`text`, nullable; set on `decided`), and on `decided` a `procedures` array of `line_number`, `decision`, and `denial_reason` when the caller also holds `view_denial_reason`. A caller without `view_audit` gets the same request with `events` absent. That is not a 403.
 - **401** — `error.code` `session_invalid`, `error.message`.
@@ -197,6 +198,7 @@ Content-Type: application/json
   ],
   "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
   "health_plan_id": "OXB-1001",
+  "coverage_note": null,
   "patient_name": "Alex Rivera",
   "practice_name": "Maine Orthopedics",
   "requester_notes": "Low back pain, conservative care completed.",
@@ -323,6 +325,7 @@ Content-Type: application/json
   ],
   "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
   "health_plan_id": "OXB-1001",
+  "coverage_note": null,
   "patient_name": "Alex Rivera",
   "practice_name": "Maine Orthopedics",
   "requester_notes": "Low back pain, conservative care completed.",
@@ -1081,6 +1084,8 @@ X-Actor-Service: milo
       ],
       "diagnosis": "M54.5",
       "date_of_service": "2026-12-01",
+      "coverage_id": "a11ce001-1111-4222-8333-444455556601",
+      "coverage_note": null,
       "requester_notes": "Low back pain, conservative care completed.",
       "approval_status": "pending",
       "idempotency_key": "8f1c2d3e-4a5b-4678-9c0d-1e2f3a4b5c6d"
@@ -1107,6 +1112,8 @@ Content-Type: application/json
       ],
       "diagnosis": "M54.5",
       "date_of_service": "2026-12-01",
+      "coverage_id": "a11ce001-1111-4222-8333-444455556601",
+      "coverage_note": null,
       "requester_notes": "Low back pain, conservative care completed.",
       "approval_status": "pending",
       "last_reviewed_by": null,
@@ -1260,6 +1267,8 @@ X-Actor-Service: milo
           ],
           "diagnosis": "M54.5",
           "date_of_service": "2026-12-01",
+          "coverage_id": "a11ce001-1111-4222-8333-444455556601",
+          "coverage_note": null,
           "approval_status": "pending",
           "idempotency_key": "8f1c2d3e-4a5b-4678-9c0d-1e2f3a4b5c6d"
         }
@@ -1307,6 +1316,8 @@ Content-Type: application/json
           ],
           "diagnosis": "M54.5",
           "date_of_service": "2026-12-01",
+          "coverage_id": "a11ce001-1111-4222-8333-444455556601",
+          "coverage_note": null,
           "requester_notes": null,
           "approval_status": "pending",
           "last_reviewed_by": null,

@@ -51,6 +51,8 @@ A member has one row per health plan. One of those rows is the primary plan. The
   - `denial_reason` (`text`, nullable) — Required when `decision` is `denied`.
 - `diagnosis` (`text`, required) — ICD-10 code.
 - `date_of_service` (`date`, required) — Planned date of the procedures.
+- `coverage_id` (`uuid`, nullable) — The coverage row chosen at filing. The primary plan when that plan contains the date of service. Otherwise the one non-primary plan that contains the date. Null when no plan contains the date, or when more than one non-primary plan does. References `patient_health_coverage`. Removing that coverage row sets this to null and leaves the request.
+- `coverage_note` (`text`, nullable) — Why a non-primary plan was used, or that the office must choose among several. Null when the primary plan was stored, or when no plan contained the date.
 - `requester_notes` (`text`, nullable) — Clinical note from the office. Hidden from members.
 - `approval_status` (`text`, required) — `pending`, `approved`, `denied`, `partial`, or `expired`.
 - `last_reviewed_by` (`uuid`, nullable) — Reviewer who decided. Required when status is `approved`, `denied`, or `partial`. References `users`.

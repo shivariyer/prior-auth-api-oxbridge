@@ -1,7 +1,8 @@
 """HTTP entrypoint for Milo.
 
 ``GET /healthz`` only checks that the process is up. It does not call Apollo
-or Gaia. Logs record the method, path, status, and error code. They do not
+or Gaia. ``POST /v1/authorizations`` files one request.
+Logs record the method, path, status, and error code. They do not
 record bearer tokens, patient names, requester notes, or denial reasons.
 """
 
@@ -13,6 +14,7 @@ import os
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from socketserver import ThreadingMixIn
 from typing import Any
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
@@ -21,13 +23,17 @@ from gaia.allowlist import MILO
 from gaia.client import GaiaClient, client_from_environ
 
 from milo.apollo import ApolloClient
+from milo.errors import failure
+from milo.submit import submit_request
+
 
 logger = logging.getLogger("milo.http")
 
 HOST_ENV = "MILO_HOST"
 PORT_ENV = "MILO_PORT"
 APOLLO_URL_ENV = "APOLLO_URL"
-_PATHS = {"/healthz"}
+_MAX_BODY = 1_048_576
+_PATHS = {"/healthz", "/v1/authorizations"}
 _PHRASES = {
     200: "OK",
     201: "Created",
@@ -70,17 +76,19 @@ def settings_from_environ(
     return Settings(gaia=gaia, apollo=apollo, host=host, port=_port(env.get(PORT_ENV, "8082")))
 
 
-def failure(status: int, code: str, message: str) -> tuple[int, dict[str, Any]]:
-    """The shared error body. ``issues`` is empty until a call reports several."""
-    return status, {"error": {"code": code, "message": message, "issues": []}}
-
-
 class App:
     """WSGI application. Authorization calls go to Apollo and Gaia, never to PostgreSQL."""
 
-    def __init__(self, gaia: GaiaClient, apollo: ApolloClient) -> None:
+    def __init__(
+        self,
+        gaia: GaiaClient,
+        apollo: ApolloClient,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
         self.gaia = gaia
         self.apollo = apollo
+        self.clock = _utcnow if clock is None else clock
 
     def __call__(self, environ: Mapping[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
         try:
@@ -103,6 +111,24 @@ class App:
         path = environ.get("PATH_INFO", "")
         if method == "GET" and path == "/healthz":
             return 200, {"ok": True}
+        if path == "/v1/authorizations":
+            if method != "POST":
+                return failure(405, "method_not_allowed", "The method is not allowed for this route.")
+            try:
+                body = _json_body(environ)
+                body_error = None
+            except _BadRequest as exc:
+                body = None
+                body_error = str(exc)
+            return submit_request(
+                self.gaia,
+                self.apollo,
+                _header(environ, "AUTHORIZATION"),
+                _header(environ, "IDEMPOTENCY_KEY"),
+                body,
+                body_error=body_error,
+                now=self.clock(),
+            )
         if path in _PATHS:
             return failure(405, "method_not_allowed", "The method is not allowed for this route.")
         return failure(404, "not_found", "The route does not exist.")
@@ -137,6 +163,40 @@ def serve(app: App, host: str, port: int) -> None:
         server.serve_forever()
     finally:
         server.server_close()
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _header(environ: Mapping[str, Any], name: str) -> str | None:
+    value = environ.get(f"HTTP_{name}")
+    if value is None or value == "":
+        return None
+    return value
+
+
+class _BadRequest(Exception):
+    """The submission itself is unreadable. The text is a fixed sentence."""
+
+
+def _json_body(environ: Mapping[str, Any]) -> object:
+    raw = _read_body(environ)
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise _BadRequest("The request body is not valid JSON.") from None
+
+
+def _read_body(environ: Mapping[str, Any]) -> bytes:
+    raw_length = environ.get("CONTENT_LENGTH") or "0"
+    try:
+        length = int(raw_length)
+    except ValueError:
+        raise _BadRequest("The request body is too large.") from None
+    if length < 0 or length > _MAX_BODY:
+        raise _BadRequest("The request body is too large.")
+    return environ["wsgi.input"].read(length)
 
 
 def _port(raw: str) -> int:

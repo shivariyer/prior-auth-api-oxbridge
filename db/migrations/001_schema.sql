@@ -923,6 +923,11 @@ CREATE TABLE app.requests (
   procedures jsonb NOT NULL,
   diagnosis text NOT NULL,
   date_of_service date NOT NULL,
+  -- The plan chosen at filing. Null when no single plan covered the date, or
+  -- when more than one non-primary plan did. Removing the coverage row clears
+  -- this and leaves the request.
+  coverage_id uuid REFERENCES app.patient_health_coverage (coverage_id) ON DELETE SET NULL,
+  coverage_note text,
   requester_notes text,
   approval_status text NOT NULL,
   last_reviewed_by uuid REFERENCES app.users (id) ON DELETE RESTRICT,

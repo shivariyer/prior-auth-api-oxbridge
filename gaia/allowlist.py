@@ -87,6 +87,8 @@ _TABLES: dict[str, tuple[Column, ...]] = {
         Column("procedures", ColumnType.JSONB),
         Column("diagnosis", ColumnType.TEXT),
         Column("date_of_service", ColumnType.DATE),
+        Column("coverage_id", ColumnType.UUID),
+        Column("coverage_note", ColumnType.TEXT),
         Column("requester_notes", ColumnType.TEXT),
         Column("approval_status", ColumnType.TEXT),
         Column("last_reviewed_by", ColumnType.UUID),

@@ -98,7 +98,7 @@ class HealthTest(unittest.TestCase):
         absent, absent_body = _call(
             self.app,
             "POST",
-            "/v1/authorizations",
+            "/v1/no-such-route",
             {
                 "patient_name": "Alex Rivera",
                 "requester_notes": "Low back pain, conservative care completed.",
@@ -112,7 +112,7 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(self.gaia.calls, [])
         self.assertEqual(self.apollo.calls, [])
         logged = "\n".join(self.handler.messages)
-        self.assertIn("POST /v1/authorizations 404", logged)
+        self.assertIn("POST /v1/no-such-route 404", logged)
         self.assertNotIn(SESSION, logged)
         self.assertNotIn("Alex Rivera", logged)
         self.assertNotIn("Low back pain", logged)

@@ -256,7 +256,7 @@ Each seeded member has one `patient_health_coverage` row, and that row is the pr
 
 - Patient A, covered through 2028-12-31. The happy path for Maine.
 - Patient B, covered through 2028-12-31, on the Maine list. The physician reviewer does not see this patient's requests and cannot be reassigned onto them. The nurse can pick them up.
-- Patient C, on the Hawaii list, `coverage_end` 2024-12-31. Used to show `coverage_inactive`.
+- Patient C, on the Hawaii list, `coverage_end` 2024-12-31. A filing for a later date succeeds with `health_plan_id` null.
 - Patient D, covered through 2028-12-31, and in nobody's `patients` row. Used to show `patient_not_linked`. The account id is printed in the seed output for the demo.
 
 `permissions` is seeded with the four lists from section 4. No requests are seeded. The queue starts empty so a walkthrough is the real workflow.
