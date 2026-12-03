@@ -251,6 +251,7 @@ class CliTest(unittest.TestCase):
                 "patient_ids": [patient_id],
             },
         )
+        self.assertEqual(seen["authorization"], "Bearer example-session-token")
 
     def test_disable_and_enable_print_nothing(self) -> None:
         seen: list[dict[str, Any]] = []

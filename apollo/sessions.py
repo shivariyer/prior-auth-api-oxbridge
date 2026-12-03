@@ -15,7 +15,7 @@ token is the same refusal. A disabled account is refused while the row stays.
 GetPermissions returns that same account body for the caller, or for another
 account when the caller holds ``manage_permissions``. SetPermissions replaces
 the type and the links that type requires. The permission list is the one
-stored for the type.
+stored for the type. Those four lists stay as they are.
 """
 
 from __future__ import annotations

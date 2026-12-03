@@ -356,7 +356,6 @@ Identity. Base URL `http://apollo.localhost`.
 - [Logout](#logout)
 - [GetPermissions](#getpermissions)
 - [SetPermissions](#setpermissions)
-- [SetTypePermissions](#settypepermissions)
 - [Resolve session](#resolve-session)
 
 ### CreateAccount
@@ -860,7 +859,7 @@ Content-Type: application/json
 
 `PUT /v1/users/{user_id}/permissions`
 
-Permission: `manage_permissions`. Sets this user's type and the links that type requires. The permission list itself comes from the `permissions` row for the type, not from this body. Name and email are changed with [UpdateAccount](#updateaccount), not here. A member has no practice name, timezone, or patient list: the member's account id is the patient id. A member who has a coverage row stays a member. Each patient id is a member account. Coverage is not required.
+Permission: `manage_permissions`. Sets this user's type and the links that type requires. The permission list itself comes from the `permissions` row for the type, not from this body. The four lists are fixed. Name and email are changed with [UpdateAccount](#updateaccount), not here. A member has no practice name, timezone, or patient list: the member's account id is the patient id. A member who has a coverage row stays a member. Each patient id is a member account. Coverage is not required.
 
 Arguments:
 
@@ -916,49 +915,6 @@ Content-Type: application/json
     "6b9f1c2a-1111-4222-8333-444455556666",
     "7c0e2d3b-2222-4333-8444-555566667777"
   ]
-}
-```
-
-### SetTypePermissions
-
-`PUT /v1/user-types/{user_type}/permissions`
-
-Permission: `manage_permissions`. Replaces the shared permission list for that type. Every user of the type sees the new list on the next request.
-
-Arguments:
-
-- `user_type` (path, required) — `member`, `officer`, `reviewer`, or `admin`.
-- `permissions` (`text[]`, required) — the permission codes that replace the current list.
-
-Returns:
-
-- **200** — `user_type` (`text`), `permissions` (`text[]`).
-- **400** `invalid_permissions` — `error.code`, `error.message`. Unknown type or unknown permission code.
-- **401** `session_invalid` — `error.code`, `error.message`.
-- **403** — `error.code`, `error.message`. The caller lacks `manage_permissions`.
-
-Example call:
-
-```http
-PUT /v1/user-types/officer/permissions HTTP/1.1
-Host: apollo.localhost
-Authorization: Bearer example-admin-token
-Content-Type: application/json
-
-{
-  "permissions": ["submit_request", "view_practice_requests", "view_clinical_note"]
-}
-```
-
-Example return:
-
-```http
-HTTP/1.1 200 OK
-Content-Type: application/json
-
-{
-  "user_type": "officer",
-  "permissions": ["submit_request", "view_practice_requests", "view_clinical_note"]
 }
 ```
 

@@ -16,8 +16,8 @@
 
 ## permissions
 
-- `user_type` (`text`, primary key) — `member`, `officer`, `reviewer`, or `admin`. One row per type.
-- `permissions` (`text[]`, required) — Permission codes for that type. Every user of the type gets this list.
+- `user_type` (`text`, primary key) — `member`, `officer`, `reviewer`, or `admin`. One row per type. These four are fixed. A new type, with its own list, is a later schema change.
+- `permissions` (`text[]`, required) — Permission codes for that type. Every user of the type gets this list. Apollo does not change it.
 
 ## patient_health_coverage
 
