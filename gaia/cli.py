@@ -339,14 +339,24 @@ def _table(rows: Sequence[Mapping[str, Any]]) -> str:
 
 def _cell(value: Any) -> str:
     if value is None:
-        text = ""
-    elif isinstance(value, (dict, list)):
-        text = json.dumps(value, separators=(",", ":"))
-    else:
-        text = str(value).replace("\n", " ")
+        return ""
+    if isinstance(value, list):
+        return _list_cell(value)
+    if isinstance(value, dict):
+        return json.dumps(value, separators=(",", ":"))
+    text = str(value).replace("\n", " ")
     if len(text) > 60:
         return text[:59] + "…"
     return text
+
+
+def _list_cell(value: list[Any]) -> str:
+    """Print every item. A permission list is short, and cutting it hides codes."""
+    if not value:
+        return "[]"
+    if any(isinstance(item, (dict, list)) for item in value):
+        return json.dumps(value, separators=(",", ":"))
+    return ", ".join("" if item is None else str(item) for item in value)
 
 
 if __name__ == "__main__":

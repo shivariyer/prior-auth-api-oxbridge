@@ -185,6 +185,47 @@ class CliTest(unittest.TestCase):
         self.assertEqual(seen[0][1]["require_count"], 1)
         self.assertEqual(seen[0][1]["filters"][0]["column"], "doctor_id")
 
+    def test_a_permission_list_is_printed_in_full(self) -> None:
+        permissions = [
+            "reassign_request",
+            "view_all",
+            "view_clinical_note",
+            "view_denial_reason",
+            "view_audit",
+            "manage_permissions",
+        ]
+
+        def opener(request: Any, timeout: int = 30) -> _Response:
+            return _Response(200, {"rows": [{"user_type": "admin", "permissions": permissions}]})
+
+        stdout, code = _run(
+            [
+                "--service", "apollo",
+                "--token", "apollo-token",
+                "select", "permissions",
+                "--columns", "permissions",
+                "--where", "user_type=eq:admin",
+            ],
+            opener=opener,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn(", ".join(permissions), stdout)
+        self.assertNotIn("…", stdout)
+
+    def test_a_long_note_is_shortened(self) -> None:
+        note = "Low back pain. " * 8
+
+        def opener(request: Any, timeout: int = 30) -> _Response:
+            return _Response(200, {"rows": [{"requester_notes": note}]})
+
+        stdout, code = _run(
+            ["--token", MILO_TOKEN, "select", "requests", "--columns", "requester_notes"],
+            opener=opener,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("…", stdout)
+        self.assertNotIn(note, stdout)
+
     def test_a_missing_token_names_the_variable(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
             stderr, code = _run(["--service", "milo", "health"], stderr=True, opener=lambda *_args, **_kwargs: None)
