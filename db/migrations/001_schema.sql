@@ -153,55 +153,55 @@ BEGIN
 END;
 $$;
 
--- Extra coverage spans, used when the primary start and end are not enough.
--- An empty array is valid. Each object has exactly the four keys, so a typo
--- in a key is not stored. Every span has an end on or after its start.
-CREATE FUNCTION app.coverage_list_valid(spans jsonb) RETURNS boolean
+-- A member with coverage has exactly one primary plan. A sole row is made
+-- primary here, so an insert does not have to remember the flag. PostgreSQL
+-- cannot defer a partial unique index, so this deferred trigger is the check
+-- that lets one transaction clear the old primary and set the new one.
+CREATE FUNCTION app.enforce_one_primary_coverage() RETURNS trigger
 LANGUAGE plpgsql
-IMMUTABLE
 SET search_path = app, pg_catalog
 AS $$
 DECLARE
-  elem jsonb;
-  keys text[];
-  start_on date;
-  end_on date;
-  plan_name text;
-  plan_id text;
+  member_id uuid;
+  plan_count integer;
+  primary_count integer;
 BEGIN
-  IF jsonb_typeof(spans) IS DISTINCT FROM 'array' THEN
-    RETURN false;
+  member_id := COALESCE(NEW.patient_id, OLD.patient_id);
+  SELECT count(*), count(*) FILTER (WHERE is_primary)
+    INTO plan_count, primary_count
+  FROM app.patient_health_coverage
+  WHERE patient_id = member_id;
+  IF plan_count = 1 AND primary_count = 0 THEN
+    -- A delete cannot name the plan that should take over, so it does not
+    -- promote the row that remains. An insert or update of the only plan does.
+    IF TG_OP = 'DELETE' THEN
+      RAISE EXCEPTION 'a member has one primary plan'
+        USING ERRCODE = '23514', CONSTRAINT = 'coverage_one_primary';
+    END IF;
+    UPDATE app.patient_health_coverage
+      SET is_primary = true
+      WHERE patient_id = member_id;
+    RETURN NULL;
   END IF;
-  FOR elem IN SELECT value FROM jsonb_array_elements(spans) AS t(value) LOOP
-    IF jsonb_typeof(elem) IS DISTINCT FROM 'object' THEN
-      RETURN false;
+  IF plan_count > 1 AND primary_count <> 1 THEN
+    RAISE EXCEPTION 'a member has one primary plan'
+      USING ERRCODE = '23514', CONSTRAINT = 'coverage_one_primary';
+  END IF;
+  IF TG_OP = 'UPDATE' AND OLD.patient_id IS DISTINCT FROM NEW.patient_id THEN
+    SELECT count(*), count(*) FILTER (WHERE is_primary)
+      INTO plan_count, primary_count
+    FROM app.patient_health_coverage
+    WHERE patient_id = OLD.patient_id;
+    IF plan_count = 1 AND primary_count = 0 THEN
+      UPDATE app.patient_health_coverage
+        SET is_primary = true
+        WHERE patient_id = OLD.patient_id;
+    ELSIF plan_count > 1 AND primary_count <> 1 THEN
+      RAISE EXCEPTION 'a member has one primary plan'
+        USING ERRCODE = '23514', CONSTRAINT = 'coverage_one_primary';
     END IF;
-    SELECT coalesce(array_agg(k ORDER BY k), '{}') INTO keys
-    FROM jsonb_object_keys(elem) AS k;
-    -- Sorted so key order in the JSON does not matter, and an extra or missing key fails.
-    IF keys <> ARRAY['coverage_end', 'coverage_start', 'health_plan_id', 'health_plan_name'] THEN
-      RETURN false;
-    END IF;
-    IF jsonb_typeof(elem -> 'health_plan_name') IS DISTINCT FROM 'string'
-       OR jsonb_typeof(elem -> 'health_plan_id') IS DISTINCT FROM 'string'
-       OR jsonb_typeof(elem -> 'coverage_start') IS DISTINCT FROM 'string' THEN
-      RETURN false;
-    END IF;
-    plan_name := elem ->> 'health_plan_name';
-    plan_id := elem ->> 'health_plan_id';
-    start_on := app.date_or_null(elem ->> 'coverage_start');
-    IF plan_name IS NULL OR btrim(plan_name) = '' OR plan_id IS NULL OR btrim(plan_id) = '' OR start_on IS NULL THEN
-      RETURN false;
-    END IF;
-    IF jsonb_typeof(elem -> 'coverage_end') IS DISTINCT FROM 'string' THEN
-      RETURN false;
-    END IF;
-    end_on := app.date_or_null(elem ->> 'coverage_end');
-    IF end_on IS NULL OR end_on < start_on THEN
-      RETURN false;
-    END IF;
-  END LOOP;
-  RETURN true;
+  END IF;
+  RETURN NULL;
 END;
 $$;
 
@@ -777,7 +777,7 @@ BEGIN
 END;
 $$;
 
--- A coverage row's id is the member's account id. The row stays only while
+-- A coverage row's patient_id is the member's account id. The row stays only while
 -- that account is a member, so changing the type is refused while it exists.
 CREATE FUNCTION app.enforce_coverage() RETURNS trigger
 LANGUAGE plpgsql
@@ -869,27 +869,38 @@ CREATE TABLE app.users (
   CONSTRAINT users_timezone_iana CHECK (timezone IS NULL OR app.is_iana_timezone(timezone))
 );
 
--- One row per member the plan covers. patient_id is that member's account id.
--- coverage_list holds any further spans. Whether a span covers a date of
--- service is Milo's filing rule. Removing this row leaves the account and any
--- request that names the member. Deleting the account removes this row in the
--- same transaction, and only when that account delete succeeds. The member's
--- name stays on users.
+-- One row per health plan. patient_id is the member's account id. A member
+-- may have several plans, and exactly one of them is primary while any row
+-- exists. coverage_rules is free text. Whether a span covers a date of
+-- service is Milo's filing rule. Removing one row leaves the account, the
+-- other plans, and any request that names the member. Deleting the account
+-- removes every plan row in the same transaction, and only when that account
+-- delete succeeds. The member's name stays on users.
 CREATE TABLE app.patient_health_coverage (
-  patient_id uuid PRIMARY KEY REFERENCES app.users (id) ON DELETE RESTRICT,
+  coverage_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  patient_id uuid NOT NULL REFERENCES app.users (id) ON DELETE RESTRICT,
   health_plan_name text NOT NULL,
   health_plan_id text NOT NULL,
   coverage_start date NOT NULL,
   coverage_end date NOT NULL,
-  coverage_list jsonb NOT NULL DEFAULT '[]'::jsonb,
+  coverage_rules text,
+  is_primary boolean NOT NULL DEFAULT false,
   CONSTRAINT patient_health_coverage_plan_id_unique UNIQUE (health_plan_id),
   CONSTRAINT coverage_names_present CHECK (
     char_length(btrim(health_plan_name)) > 0
     AND char_length(btrim(health_plan_id)) > 0
   ),
   CONSTRAINT coverage_dates CHECK (coverage_end >= coverage_start),
-  CONSTRAINT coverage_list_valid CHECK (app.coverage_list_valid(coverage_list))
+  CONSTRAINT coverage_rules_present CHECK (
+    coverage_rules IS NULL OR char_length(btrim(coverage_rules)) > 0
+  )
 );
+
+-- At most one primary per member between statements. The deferred trigger
+-- above is what accepts a transaction that moves the flag.
+CREATE UNIQUE INDEX patient_health_coverage_one_primary
+  ON app.patient_health_coverage (patient_id)
+  WHERE is_primary;
 
 -- doctor_id is the officer or the reviewer, not a clinical title. The meaning
 -- of patient_ids depends on that account's role and is enforced by the trigger,
@@ -1055,6 +1066,12 @@ AFTER INSERT OR UPDATE ON app.patient_health_coverage
 DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
 EXECUTE FUNCTION app.enforce_coverage();
+
+CREATE CONSTRAINT TRIGGER coverage_one_primary
+AFTER INSERT OR UPDATE OR DELETE ON app.patient_health_coverage
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION app.enforce_one_primary_coverage();
 
 CREATE CONSTRAINT TRIGGER users_coverage_member
 AFTER INSERT OR UPDATE ON app.users

@@ -39,12 +39,14 @@ class AllowlistTest(unittest.TestCase):
         self.assertEqual(
             names(APOLLO, "patient_health_coverage", write=True),
             (
+                "coverage_id",
                 "patient_id",
                 "health_plan_name",
                 "health_plan_id",
                 "coverage_start",
                 "coverage_end",
-                "coverage_list",
+                "coverage_rules",
+                "is_primary",
             ),
         )
         delete_table(APOLLO, "patient_health_coverage")

@@ -2,8 +2,9 @@
 
 ``GET /healthz`` only checks that the process is up. It does not call Gaia.
 ``POST /v1/accounts`` creates an account. ``PATCH /v1/accounts/{user_id}``
-changes its name or email. ``PUT`` and ``DELETE``
-``/v1/accounts/{user_id}/coverage`` record and remove coverage.
+changes its name or email. ``PUT /v1/accounts/{user_id}/coverage`` records one plan.
+``PATCH`` and ``DELETE /v1/accounts/{user_id}/coverage/{coverage_id}``
+change or remove that plan.
 ``DELETE /v1/accounts/{user_id}`` removes the account.
 ``POST /v1/accounts/{user_id}/disable`` and ``enable`` change
 whether that account can log in. ``POST /v1/sessions`` logs in.
@@ -38,6 +39,7 @@ from apollo.accounts import (
     failure,
     set_coverage,
     update_account,
+    update_coverage,
 )
 from apollo.sessions import get_permissions, login, logout, new_token, resolve_session, utcnow
 
@@ -52,6 +54,10 @@ _USER_PERMISSIONS = re.compile(
 )
 _ACCOUNT_STATE = re.compile(
     r"^/v1/accounts/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/(disable|enable)$"
+)
+_ACCOUNT_COVERAGE_ID = re.compile(
+    r"^/v1/accounts/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    r"/coverage/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
 )
 _ACCOUNT_COVERAGE = re.compile(
     r"^/v1/accounts/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/coverage$"
@@ -149,6 +155,32 @@ class App:
             if account_state.group(2) == "disable":
                 return disable_account(self.gaia, _header(environ, "AUTHORIZATION"), user_id, now=self.clock())
             return enable_account(self.gaia, _header(environ, "AUTHORIZATION"), user_id, now=self.clock())
+        coverage_row = _ACCOUNT_COVERAGE_ID.fullmatch(path)
+        if coverage_row is not None:
+            user_id = coverage_row.group(1).lower()
+            coverage_id = coverage_row.group(2).lower()
+            if method == "PATCH":
+                try:
+                    body = _json_body(environ)
+                except _BadRequest as exc:
+                    return failure(400, "invalid_coverage", str(exc))
+                return update_coverage(
+                    self.gaia,
+                    _header(environ, "AUTHORIZATION"),
+                    user_id,
+                    coverage_id,
+                    body,
+                    now=self.clock(),
+                )
+            if method == "DELETE":
+                return delete_coverage(
+                    self.gaia,
+                    _header(environ, "AUTHORIZATION"),
+                    user_id,
+                    coverage_id,
+                    now=self.clock(),
+                )
+            return failure(405, "method_not_allowed", "The method is not allowed for this route.")
         coverage = _ACCOUNT_COVERAGE.fullmatch(path)
         if coverage is not None:
             user_id = coverage.group(1).lower()
@@ -164,8 +196,6 @@ class App:
                     body,
                     now=self.clock(),
                 )
-            if method == "DELETE":
-                return delete_coverage(self.gaia, _header(environ, "AUTHORIZATION"), user_id, now=self.clock())
             return failure(405, "method_not_allowed", "The method is not allowed for this route.")
         account = _ACCOUNT.fullmatch(path)
         if account is not None:

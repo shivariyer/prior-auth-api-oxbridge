@@ -78,22 +78,39 @@ def _run(args: argparse.Namespace, opener: Opener, out: TextIO) -> None:
         )
         return
     if args.command == "set-coverage":
+        coverage: dict[str, object] = {
+            "health_plan_name": args.health_plan_name,
+            "health_plan_id": args.health_plan_id,
+            "coverage_start": args.coverage_start,
+            "coverage_end": args.coverage_end,
+        }
+        if args.coverage_rules is not None:
+            coverage["coverage_rules"] = args.coverage_rules
+        if args.is_primary is not None:
+            coverage["is_primary"] = args.is_primary == "true"
+        _emit(client.set_coverage(_session_token(args), args.user_id, coverage), out)
+        return
+    if args.command == "update-coverage":
+        changes: dict[str, object] = {}
+        if args.health_plan_name is not None:
+            changes["health_plan_name"] = args.health_plan_name
+        if args.health_plan_id is not None:
+            changes["health_plan_id"] = args.health_plan_id
+        if args.coverage_start is not None:
+            changes["coverage_start"] = args.coverage_start
+        if args.coverage_end is not None:
+            changes["coverage_end"] = args.coverage_end
+        if args.coverage_rules is not None:
+            changes["coverage_rules"] = None if args.coverage_rules == "" else args.coverage_rules
+        if args.is_primary is not None:
+            changes["is_primary"] = args.is_primary == "true"
         _emit(
-            client.set_coverage(
-                _session_token(args),
-                args.user_id,
-                {
-                    "health_plan_name": args.health_plan_name,
-                    "health_plan_id": args.health_plan_id,
-                    "coverage_start": args.coverage_start,
-                    "coverage_end": args.coverage_end,
-                },
-            ),
+            client.update_coverage(_session_token(args), args.user_id, args.coverage_id, changes),
             out,
         )
         return
     if args.command == "delete-coverage":
-        client.delete_coverage(_session_token(args), args.user_id)
+        client.delete_coverage(_session_token(args), args.user_id, args.coverage_id)
         return
     if args.command == "login":
         _emit(client.login(args.email), out)
@@ -146,9 +163,22 @@ def _parser() -> argparse.ArgumentParser:
     coverage.add_argument("--health-plan-id", required=True)
     coverage.add_argument("--coverage-start", required=True)
     coverage.add_argument("--coverage-end", required=True)
+    coverage.add_argument("--coverage-rules")
+    coverage.add_argument("--is-primary", choices=("true", "false"))
     coverage.add_argument("--token", help="Defaults to APOLLO_SESSION.")
-    remove_coverage = commands.add_parser("delete-coverage", help="Remove a member's coverage.")
+    change_coverage = commands.add_parser("update-coverage", help="Change fields on one plan.")
+    change_coverage.add_argument("user_id")
+    change_coverage.add_argument("coverage_id")
+    change_coverage.add_argument("--health-plan-name")
+    change_coverage.add_argument("--health-plan-id")
+    change_coverage.add_argument("--coverage-start")
+    change_coverage.add_argument("--coverage-end")
+    change_coverage.add_argument("--coverage-rules", help="An empty value clears the rules.")
+    change_coverage.add_argument("--is-primary", choices=("true", "false"))
+    change_coverage.add_argument("--token", help="Defaults to APOLLO_SESSION.")
+    remove_coverage = commands.add_parser("delete-coverage", help="Remove one plan.")
     remove_coverage.add_argument("user_id")
+    remove_coverage.add_argument("coverage_id")
     remove_coverage.add_argument("--token", help="Defaults to APOLLO_SESSION.")
     session = commands.add_parser("login", help="Log in with an email address. Prints the token once.")
     session.add_argument("email")

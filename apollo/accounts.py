@@ -9,12 +9,12 @@ only requires the stored email to be non-empty, so an address with no ``@``
 or no dotted domain is refused here.
 
 The account, or an admin, can change the name and the email. A member, or an
-admin, can record or remove that member's coverage. Removing coverage leaves
-the account.
+admin, can record, change, or remove one of that member's plans. Removing one
+plan leaves the account and the member's other plans.
 
-Delete, disable, and enable require an admin session. Delete removes the
+Delete, disable, and enable require an admin session. Delete removes every
 coverage row and an empty patient list in the same transaction as the
-account. The coverage delete is kept only when the account delete commits. A
+account. Those coverage deletes are kept only when the account delete commits. A
 non-empty list, an account named by a request or a workflow row, or an
 account that is on an officer or reviewer list, stays. Disable sets
 ``disabled_at`` and revokes the current session. The row stays. Enable clears
@@ -33,9 +33,21 @@ _EMAIL = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _EMAIL_UNIQUE = "users_email_unique"
 _PLAN_ID = "patient_health_coverage_plan_id_unique"
-_COVERAGE_PK = "patient_health_coverage_pkey"
-_COVERAGE_SHAPE = frozenset({"coverage_dates", "coverage_list_valid", "coverage_names_present"})
-_SPAN_KEYS = frozenset({"health_plan_name", "health_plan_id", "coverage_start", "coverage_end"})
+_PRIMARY = frozenset({"coverage_one_primary", "patient_health_coverage_one_primary"})
+_COVERAGE_SHAPE = frozenset({"coverage_dates", "coverage_names_present", "coverage_rules_present"})
+_COVERAGE_KEYS = frozenset(
+    {"health_plan_name", "health_plan_id", "coverage_start", "coverage_end", "coverage_rules", "is_primary"}
+)
+_PLAN_COLUMNS = [
+    "coverage_id",
+    "patient_id",
+    "health_plan_name",
+    "health_plan_id",
+    "coverage_start",
+    "coverage_end",
+    "coverage_rules",
+    "is_primary",
+]
 _IN_USE = (
     "This account is named by a request or a workflow row, its patient list is not empty, "
     "or its id is on an officer or reviewer list."
@@ -251,58 +263,182 @@ def set_coverage(
     *,
     now: datetime,
 ) -> tuple[int, dict[str, Any]]:
-    """Insert or replace the member's coverage row. The account stays."""
+    """Insert or replace one plan. The member's other plans stay."""
     allowed = _coverage_caller(gaia, authorization, user_id, now, writing=True)
     if _is_error(allowed):
         return allowed
-    _caller, account_type = allowed
-    if account_type != "member":
-        return failure(409, "coverage_member", "Coverage belongs to a member account.")
-    fields = _coverage_fields(body)
+    fields = _set_coverage_fields(body)
     if isinstance(fields, tuple):
         return fields
-    existing = _coverage_row(gaia, user_id)
+    plans = _member_plans(gaia, user_id)
+    if isinstance(plans, tuple):
+        return plans
+    existing = next((plan for plan in plans if plan["health_plan_id"] == fields["health_plan_id"]), None)
+    others = [plan for plan in plans if plan is not existing]
+    primary = _stored_primary(fields["is_primary"], existing, others)
+    stored = {
+        "patient_id": user_id,
+        "health_plan_name": fields["health_plan_name"],
+        "health_plan_id": fields["health_plan_id"],
+        "coverage_start": fields["coverage_start"],
+        "coverage_end": fields["coverage_end"],
+        "coverage_rules": fields["coverage_rules"],
+        "is_primary": primary,
+    }
+    if existing is None:
+        saved = _save_coverage(
+            gaia,
+            user_id,
+            None,
+            primary,
+            others,
+            {"op": "insert", "table": "patient_health_coverage", "rows": [stored]},
+        )
+        if isinstance(saved, tuple):
+            return saved
+        if saved is None:
+            try:
+                saved = gaia.insert({"table": "patient_health_coverage", "rows": [stored]})
+            except GaiaError as exc:
+                return _coverage_error(exc)
+            inserted = saved
+        else:
+            results = saved.get("results") if isinstance(saved, dict) else None
+            inserted = results[-1] if isinstance(results, list) and results else None
+        row = _coverage_public(_inserted_coverage(inserted))
+        if row is None:
+            return failure(500, "internal_error", "The request could not be completed.")
+        return 201, row
+    saved = _save_coverage(
+        gaia,
+        user_id,
+        existing["coverage_id"],
+        primary,
+        others,
+        {
+            "op": "update",
+            "table": "patient_health_coverage",
+            "filters": [{"column": "coverage_id", "op": "eq", "value": existing["coverage_id"]}],
+            "set": {key: value for key, value in stored.items() if key not in {"coverage_id", "patient_id"}},
+            "require_count": 1,
+        },
+    )
+    if isinstance(saved, tuple):
+        return saved
+    if saved is None:
+        written = _write_coverage(gaia, existing["coverage_id"], stored)
+        if isinstance(written, tuple):
+            return written
+    return 200, {**stored, "coverage_id": existing["coverage_id"]}
+
+
+def update_coverage(
+    gaia: GaiaClient,
+    authorization: str | None,
+    user_id: str,
+    coverage_id: str,
+    body: object,
+    *,
+    now: datetime,
+) -> tuple[int, dict[str, Any]]:
+    """Change the fields present in the body. The call does not insert a row."""
+    allowed = _coverage_caller(gaia, authorization, user_id, now, writing=True)
+    if _is_error(allowed):
+        return allowed
+    changes = _update_coverage_fields(body)
+    if isinstance(changes, tuple):
+        return changes
+    existing = _coverage_by_id(gaia, user_id, coverage_id)
     if isinstance(existing, tuple):
         return existing
-    stored = {"patient_id": user_id, **fields}
     if existing is None:
-        try:
-            gaia.insert({"table": "patient_health_coverage", "rows": [stored]})
-        except GaiaError as exc:
-            if exc.constraint == _COVERAGE_PK:
-                replaced = _write_coverage(gaia, user_id, fields)
-                if isinstance(replaced, tuple):
-                    return replaced
-                return 200, stored
-            return _coverage_error(exc)
-        return 201, stored
-    replaced = _write_coverage(gaia, user_id, fields)
-    if isinstance(replaced, tuple):
-        return replaced
-    return 200, stored
+        return failure(404, "coverage_not_found", "This coverage does not exist.")
+    plans = _member_plans(gaia, user_id)
+    if isinstance(plans, tuple):
+        return plans
+    others = [plan for plan in plans if plan["coverage_id"] != coverage_id]
+    merged = dict(existing)
+    merged.update(changes)
+    if "coverage_start" in changes or "coverage_end" in changes:
+        start = _calendar_date(merged["coverage_start"])
+        end = _calendar_date(merged["coverage_end"])
+        if start is None or end is None or end < start:
+            return failure(
+                400,
+                "invalid_coverage",
+                "Enter coverage that has a start and an end, with the end on or after the start.",
+            )
+    if "is_primary" in changes:
+        if changes["is_primary"] is False and existing["is_primary"] and others:
+            return failure(409, "primary_coverage", "Choose another primary plan first.")
+        if changes["is_primary"] is True and not existing["is_primary"]:
+            end = _calendar_date(merged["coverage_end"])
+            if end is None:
+                return failure(500, "internal_error", "The request could not be completed.")
+            if end < now.astimezone(timezone.utc).date():
+                return failure(409, "coverage_ended", "Choose a plan that has not ended.")
+        merged["is_primary"] = True if not others else changes["is_primary"]
+    if not changes:
+        public = _coverage_public(existing)
+        if public is None:
+            return failure(500, "internal_error", "The request could not be completed.")
+        return 200, public
+    payload = {key: merged[key] for key in changes}
+    saved = _save_coverage(
+        gaia,
+        user_id,
+        coverage_id,
+        bool(merged["is_primary"]),
+        others,
+        {
+            "op": "update",
+            "table": "patient_health_coverage",
+            "filters": [{"column": "coverage_id", "op": "eq", "value": coverage_id}],
+            "set": payload,
+            "require_count": 1,
+        },
+    )
+    if isinstance(saved, tuple):
+        return saved
+    written = None if saved is not None else _write_coverage(gaia, coverage_id, payload)
+    if isinstance(written, tuple):
+        return written
+    public = _coverage_public(merged)
+    if public is None:
+        return failure(500, "internal_error", "The request could not be completed.")
+    return 200, public
 
 
 def delete_coverage(
     gaia: GaiaClient,
     authorization: str | None,
     user_id: str,
+    coverage_id: str,
     *,
     now: datetime,
 ) -> tuple[int, dict[str, Any] | None]:
-    """Remove the coverage row. The account, requests, and patient lists stay."""
+    """Remove one plan. The account, the other plans, requests, and patient lists stay."""
     allowed = _coverage_caller(gaia, authorization, user_id, now, writing=False)
     if _is_error(allowed):
         return allowed
-    existing = _coverage_row(gaia, user_id)
+    existing = _coverage_by_id(gaia, user_id, coverage_id)
     if isinstance(existing, tuple):
         return existing
     if existing is None:
-        return failure(404, "coverage_not_found", "This member has no coverage row.")
+        return failure(404, "coverage_not_found", "This coverage does not exist.")
+    plans = _member_plans(gaia, user_id)
+    if isinstance(plans, tuple):
+        return plans
+    if existing["is_primary"] and any(plan["coverage_id"] != coverage_id for plan in plans):
+        return failure(409, "primary_coverage", "Choose another primary plan before removing this one.")
     try:
         gaia.delete(
             {
                 "table": "patient_health_coverage",
-                "filters": [{"column": "patient_id", "op": "eq", "value": user_id}],
+                "filters": [
+                    {"column": "coverage_id", "op": "eq", "value": coverage_id},
+                    {"column": "patient_id", "op": "eq", "value": user_id},
+                ],
                 "require_count": 1,
             }
         )
@@ -623,20 +759,54 @@ def _account_type(gaia: GaiaClient, user_id: str) -> str | None | tuple[int, dic
     return account_type
 
 
-def _coverage_row(gaia: GaiaClient, user_id: str) -> dict[str, Any] | None | tuple[int, dict[str, Any]]:
+def _stored_primary(requested: bool | None, existing: dict[str, Any] | None, others: list[dict[str, Any]]) -> bool:
+    """The flag to store. The member's only plan is primary, and ``false`` does not move the flag."""
+    if not others and existing is None:
+        return True
+    if not others and existing is not None:
+        return True
+    if requested is True:
+        return True
+    if existing is not None and existing["is_primary"]:
+        return True
+    return False
+
+
+def _member_plans(gaia: GaiaClient, user_id: str) -> list[dict[str, Any]] | tuple[int, dict[str, Any]]:
     try:
         found = gaia.select(
             {
                 "table": "patient_health_coverage",
-                "columns": [
-                    "patient_id",
-                    "health_plan_name",
-                    "health_plan_id",
-                    "coverage_start",
-                    "coverage_end",
-                    "coverage_list",
-                ],
+                "columns": _PLAN_COLUMNS,
                 "filters": [{"column": "patient_id", "op": "eq", "value": user_id}],
+                "limit": 100,
+            }
+        )
+    except GaiaError:
+        return failure(500, "internal_error", "The request could not be completed.")
+    rows = _selected_rows(found)
+    if rows is None:
+        return failure(500, "internal_error", "The request could not be completed.")
+    plans = [_coverage_public(row) for row in rows]
+    if any(plan is None for plan in plans):
+        return failure(500, "internal_error", "The request could not be completed.")
+    return plans
+
+
+def _coverage_by_id(
+    gaia: GaiaClient,
+    user_id: str,
+    coverage_id: str,
+) -> dict[str, Any] | None | tuple[int, dict[str, Any]]:
+    try:
+        found = gaia.select(
+            {
+                "table": "patient_health_coverage",
+                "columns": _PLAN_COLUMNS,
+                "filters": [
+                    {"column": "coverage_id", "op": "eq", "value": coverage_id},
+                    {"column": "patient_id", "op": "eq", "value": user_id},
+                ],
                 "limit": 1,
             }
         )
@@ -647,16 +817,54 @@ def _coverage_row(gaia: GaiaClient, user_id: str) -> dict[str, Any] | None | tup
         return failure(500, "internal_error", "The request could not be completed.")
     if not rows:
         return None
-    return rows[0]
+    return _coverage_public(rows[0])
 
 
-def _write_coverage(gaia: GaiaClient, user_id: str, fields: dict[str, Any]) -> None | tuple[int, dict[str, Any]]:
+def _save_coverage(
+    gaia: GaiaClient,
+    user_id: str,
+    keep_id: str | None,
+    primary: bool,
+    others: list[dict[str, Any]],
+    write: dict[str, Any],
+) -> dict[str, Any] | None | tuple[int, dict[str, Any]]:
+    """Clear the old primary and write this plan in one transaction.
+
+    A separate clear would commit with no primary, and the database refuses that.
+    ``None`` means this write does not move the primary.
+    """
+    if not primary or not any(plan["is_primary"] for plan in others):
+        return None
+    filters: list[dict[str, Any]] = [
+        {"column": "patient_id", "op": "eq", "value": user_id},
+        {"column": "is_primary", "op": "eq", "value": True},
+    ]
+    if keep_id is not None:
+        filters.append({"column": "coverage_id", "op": "neq", "value": keep_id})
+    try:
+        return gaia.transaction(
+            [
+                {
+                    "op": "update",
+                    "table": "patient_health_coverage",
+                    "filters": filters,
+                    "set": {"is_primary": False},
+                },
+                write,
+            ]
+        )
+    except GaiaError as exc:
+        return _coverage_error(exc)
+
+
+def _write_coverage(gaia: GaiaClient, coverage_id: str, fields: dict[str, Any]) -> None | tuple[int, dict[str, Any]]:
+    payload = {key: value for key, value in fields.items() if key not in {"coverage_id", "patient_id"}}
     try:
         gaia.update(
             {
                 "table": "patient_health_coverage",
-                "filters": [{"column": "patient_id", "op": "eq", "value": user_id}],
-                "set": fields,
+                "filters": [{"column": "coverage_id", "op": "eq", "value": coverage_id}],
+                "set": payload,
                 "require_count": 1,
             }
         )
@@ -671,6 +879,8 @@ def _coverage_error(exc: GaiaError) -> tuple[int, dict[str, Any]]:
             return failure(409, "plan_id_already_registered", "This plan id is already registered.")
         if exc.constraint == "coverage_member":
             return failure(409, "coverage_member", "Coverage belongs to a member account.")
+        if exc.constraint in _PRIMARY:
+            return failure(409, "primary_coverage", "Choose another primary plan first.")
         if exc.constraint in _COVERAGE_SHAPE:
             return failure(
                 400,
@@ -680,55 +890,147 @@ def _coverage_error(exc: GaiaError) -> tuple[int, dict[str, Any]]:
     return failure(500, "internal_error", "The request could not be completed.")
 
 
-def _coverage_fields(body: object) -> dict[str, Any] | tuple[int, dict[str, Any]]:
+def _set_coverage_fields(body: object) -> dict[str, Any] | tuple[int, dict[str, Any]]:
     if not isinstance(body, dict):
         return failure(400, "invalid_coverage", "The request body must be an object.")
-    unexpected = set(body) - {"health_plan_name", "health_plan_id", "coverage_start", "coverage_end", "coverage_list"}
+    unexpected = set(body) - _COVERAGE_KEYS
     if unexpected:
         return failure(400, "invalid_coverage", f"unexpected field {sorted(unexpected)[0]}")
     if not {"health_plan_name", "health_plan_id", "coverage_start", "coverage_end"} <= set(body):
         return failure(400, "invalid_coverage", "Enter the plan, the plan id, and the coverage dates.")
-    span = _span(body, listed=False)
-    if isinstance(span, tuple):
-        return span
-    raw_list = body.get("coverage_list", [])
-    if not isinstance(raw_list, list):
-        return failure(
-            400,
-            "invalid_coverage",
-            "Enter coverage that has a start and an end, with the end on or after the start.",
-        )
-    spans: list[dict[str, str]] = []
-    for item in raw_list:
-        parsed = _span(item, listed=True)
-        if isinstance(parsed, tuple):
-            return parsed
-        spans.append(parsed)
-    return {**span, "coverage_list": spans}
-
-
-def _span(value: object, *, listed: bool) -> dict[str, str] | tuple[int, dict[str, Any]]:
-    if not isinstance(value, dict) or (listed and set(value) != _SPAN_KEYS):
-        return failure(
-            400,
-            "invalid_coverage",
-            "Enter coverage that has a start and an end, with the end on or after the start.",
-        )
-    plan_name = _plan_text(value.get("health_plan_name"))
-    plan_id = _plan_text(value.get("health_plan_id"))
-    start = _calendar_date(value.get("coverage_start"))
-    end = _calendar_date(value.get("coverage_end"))
+    plan_name = _plan_text(body.get("health_plan_name"))
+    plan_id = _plan_text(body.get("health_plan_id"))
+    start = _calendar_date(body.get("coverage_start"))
+    end = _calendar_date(body.get("coverage_end"))
     if plan_name is None or plan_id is None or start is None or end is None or end < start:
         return failure(
             400,
             "invalid_coverage",
             "Enter coverage that has a start and an end, with the end on or after the start.",
         )
+    rules = _rules_text(body["coverage_rules"]) if "coverage_rules" in body else None
+    if isinstance(rules, tuple):
+        return rules
+    primary = _primary_flag(body["is_primary"]) if "is_primary" in body else None
+    if isinstance(primary, tuple):
+        return primary
     return {
         "health_plan_name": plan_name,
         "health_plan_id": plan_id,
         "coverage_start": start.isoformat(),
         "coverage_end": end.isoformat(),
+        "coverage_rules": rules,
+        "is_primary": primary,
+    }
+
+
+def _update_coverage_fields(body: object) -> dict[str, Any] | tuple[int, dict[str, Any]]:
+    if not isinstance(body, dict):
+        return failure(400, "invalid_coverage", "The request body must be an object.")
+    unexpected = set(body) - _COVERAGE_KEYS
+    if unexpected:
+        return failure(400, "invalid_coverage", f"unexpected field {sorted(unexpected)[0]}")
+    changes: dict[str, Any] = {}
+    if "health_plan_name" in body:
+        plan_name = _plan_text(body.get("health_plan_name"))
+        if plan_name is None:
+            return failure(
+                400,
+                "invalid_coverage",
+                "Enter coverage that has a start and an end, with the end on or after the start.",
+            )
+        changes["health_plan_name"] = plan_name
+    if "health_plan_id" in body:
+        plan_id = _plan_text(body.get("health_plan_id"))
+        if plan_id is None:
+            return failure(
+                400,
+                "invalid_coverage",
+                "Enter coverage that has a start and an end, with the end on or after the start.",
+            )
+        changes["health_plan_id"] = plan_id
+    if "coverage_start" in body:
+        start = _calendar_date(body.get("coverage_start"))
+        if start is None:
+            return failure(
+                400,
+                "invalid_coverage",
+                "Enter coverage that has a start and an end, with the end on or after the start.",
+            )
+        changes["coverage_start"] = start.isoformat()
+    if "coverage_end" in body:
+        end = _calendar_date(body.get("coverage_end"))
+        if end is None:
+            return failure(
+                400,
+                "invalid_coverage",
+                "Enter coverage that has a start and an end, with the end on or after the start.",
+            )
+        changes["coverage_end"] = end.isoformat()
+    if "coverage_rules" in body:
+        rules = _rules_text(body.get("coverage_rules"))
+        if isinstance(rules, tuple):
+            return rules
+        changes["coverage_rules"] = rules
+    if "is_primary" in body:
+        primary = _primary_flag(body.get("is_primary"))
+        if isinstance(primary, tuple):
+            return primary
+        changes["is_primary"] = primary
+    return changes
+
+
+def _rules_text(raw: object) -> str | None | tuple[int, dict[str, Any]]:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or raw.strip() == "":
+        return failure(
+            400,
+            "invalid_coverage",
+            "Enter coverage that has a start and an end, with the end on or after the start.",
+        )
+    return raw.strip()
+
+
+def _primary_flag(raw: object) -> bool | tuple[int, dict[str, Any]]:
+    if not isinstance(raw, bool):
+        return failure(
+            400,
+            "invalid_coverage",
+            "Enter coverage that has a start and an end, with the end on or after the start.",
+        )
+    return raw
+
+
+def _inserted_coverage(inserted: object) -> dict[str, Any] | None:
+    if not isinstance(inserted, dict):
+        return None
+    rows = inserted.get("rows")
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return None
+    return rows[0]
+
+
+def _coverage_public(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    text_keys = ("coverage_id", "patient_id", "health_plan_name", "health_plan_id", "coverage_start", "coverage_end")
+    if any(not isinstance(row.get(key), str) or row[key] == "" for key in text_keys):
+        return None
+    rules = row.get("coverage_rules")
+    if rules is not None and not isinstance(rules, str):
+        return None
+    if not isinstance(row.get("is_primary"), bool):
+        return None
+    return {
+        "coverage_id": row["coverage_id"],
+        "patient_id": row["patient_id"],
+        "health_plan_name": row["health_plan_name"],
+        "health_plan_id": row["health_plan_id"],
+        "coverage_start": row["coverage_start"],
+        "coverage_end": row["coverage_end"],
+        "coverage_rules": rules,
+        "is_primary": row["is_primary"],
     }
 
 

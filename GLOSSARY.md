@@ -21,7 +21,7 @@ A single access grant shared by every **Account** of one **Role**, such as submi
 _Avoid_: role
 
 **Member**:
-A person with an account the plan can cover. Their account id is the id of their **Coverage**.
+A person with an account the plan can cover. Their account id is the patient id. A member can have more than one **Coverage**. One of those is the primary plan.
 _Avoid_: patient, user, beneficiary
 
 **Provider office**:
@@ -45,7 +45,7 @@ Plan staff who oversee the queue, reassign **Reviewers**, and manage **Permissio
 _Avoid_: admin, support, superuser
 
 **Coverage**:
-The dated span, from a start through an end, for which a **Member** is eligible for services. A member has at most one.
+One health plan for a **Member**: a dated span, from a start through an end, and the rules for that plan. A member has one or more. One is the primary plan.
 _Avoid_: eligibility, benefit, plan
 
 ## Requests and decisions

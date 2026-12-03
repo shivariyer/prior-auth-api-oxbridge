@@ -30,6 +30,7 @@ class ColumnType(Enum):
     DATE = "date"
     TIMESTAMPTZ = "timestamptz"
     JSONB = "jsonb"
+    BOOLEAN = "boolean"
 
 
 @dataclass(frozen=True)
@@ -66,12 +67,14 @@ _TABLES: dict[str, tuple[Column, ...]] = {
         Column("created_at", ColumnType.TIMESTAMPTZ),
     ),
     "patient_health_coverage": (
-        Column("patient_id", ColumnType.UUID, primary_key=True),
+        Column("coverage_id", ColumnType.UUID, primary_key=True),
+        Column("patient_id", ColumnType.UUID),
         Column("health_plan_name", ColumnType.TEXT),
         Column("health_plan_id", ColumnType.TEXT),
         Column("coverage_start", ColumnType.DATE),
         Column("coverage_end", ColumnType.DATE),
-        Column("coverage_list", ColumnType.JSONB),
+        Column("coverage_rules", ColumnType.TEXT),
+        Column("is_primary", ColumnType.BOOLEAN),
     ),
     "patients": (
         Column("doctor_id", ColumnType.UUID, primary_key=True),

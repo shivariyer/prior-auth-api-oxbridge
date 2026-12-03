@@ -84,13 +84,28 @@ class ApolloClient:
         return self._request("PATCH", path, body, token=token)
 
     def set_coverage(self, token: str, user_id: str, coverage: dict[str, Any]) -> dict[str, Any]:
-        """Record a member's coverage."""
+        """Record one plan. The member's other plans stay."""
         path = "/v1/accounts/" + urllib.parse.quote(user_id, safe="") + "/coverage"
         return self._request("PUT", path, coverage, token=token)
 
-    def delete_coverage(self, token: str, user_id: str) -> None:
-        """Remove a member's coverage. The account stays."""
-        path = "/v1/accounts/" + urllib.parse.quote(user_id, safe="") + "/coverage"
+    def update_coverage(self, token: str, user_id: str, coverage_id: str, coverage: dict[str, Any]) -> dict[str, Any]:
+        """Change the fields in one plan. The call does not insert a row."""
+        path = (
+            "/v1/accounts/"
+            + urllib.parse.quote(user_id, safe="")
+            + "/coverage/"
+            + urllib.parse.quote(coverage_id, safe="")
+        )
+        return self._request("PATCH", path, coverage, token=token)
+
+    def delete_coverage(self, token: str, user_id: str, coverage_id: str) -> None:
+        """Remove one plan. The account and the member's other plans stay."""
+        path = (
+            "/v1/accounts/"
+            + urllib.parse.quote(user_id, safe="")
+            + "/coverage/"
+            + urllib.parse.quote(coverage_id, safe="")
+        )
         self._request("DELETE", path, None, token=token, empty=True)
 
     def login(self, email: str) -> dict[str, Any]:

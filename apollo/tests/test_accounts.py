@@ -297,6 +297,16 @@ def _person(user_id: str, token: str, user_type: str, *, disabled_at: str | None
     }
 
 
+def _matches(row: dict[str, Any], filters: list[dict[str, Any]]) -> bool:
+    for item in filters:
+        value = row.get(item["column"])
+        if item["op"] == "eq" and value != item["value"]:
+            return False
+        if item["op"] == "neq" and value == item["value"]:
+            return False
+    return True
+
+
 class _Accounts:
     def __init__(self, users: list[dict[str, Any]], patients: dict[str, list[str]] | None = None) -> None:
         self.users = users
@@ -318,8 +328,8 @@ class _Accounts:
                 return {"rows": []}
             return {"rows": [{"patient_ids": self.patients[column["value"]]}]}
         if body["table"] == "patient_health_coverage":
-            row = self.coverage.get(column["value"])
-            return {"rows": [] if row is None else [row]}
+            rows = [row for row in self.coverage.values() if _matches(row, body["filters"])]
+            return {"rows": rows[: body.get("limit", len(rows))]}
         if column["column"] == "token_hash":
             matched = [user for user in self.users if user.get("token_hash") == column["value"]]
         elif column["column"] == "id":
@@ -337,7 +347,12 @@ class _Accounts:
         if self.write_error is not None:
             raise self.write_error
         row = dict(body["rows"][0])
-        row.setdefault("id", USER_ID)
+        if body["table"] == "patient_health_coverage":
+            self._plans = getattr(self, "_plans", 0) + 1
+            row.setdefault("coverage_id", f"a11ce000-1111-4222-8333-44445555660{self._plans}")
+            self.coverage[row["coverage_id"]] = row
+        else:
+            row.setdefault("id", USER_ID)
         return {"rows": [row]}
 
     def update(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -346,19 +361,43 @@ class _Accounts:
             raise self.write_error
         if self.error is not None:
             raise self.error
+        if body.get("table") == "patient_health_coverage":
+            for row in self.coverage.values():
+                if _matches(row, body["filters"]):
+                    row.update(body["set"])
         return {"count": 1}
 
     def delete(self, body: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(body)
         if self.error is not None:
             raise self.error
+        if body.get("table") == "patient_health_coverage":
+            gone = [key for key, row in self.coverage.items() if _matches(row, body["filters"])]
+            for key in gone:
+                del self.coverage[key]
         return {"count": 1}
 
     def transaction(self, operations: list[dict[str, Any]]) -> dict[str, Any]:
         self.calls.append({"operations": operations})
         if self.transaction_error is not None:
             raise self.transaction_error
-        return {"results": [{"count": 1} for _operation in operations]}
+        results: list[dict[str, Any]] = []
+        for operation in operations:
+            body = {key: value for key, value in operation.items() if key != "op"}
+            if operation.get("op") == "insert" and body.get("table") == "patient_health_coverage":
+                row = dict(body["rows"][0])
+                self._plans = getattr(self, "_plans", 0) + 1
+                row.setdefault("coverage_id", f"a11ce000-1111-4222-8333-44445555660{self._plans}")
+                self.coverage[row["coverage_id"]] = row
+                results.append({"rows": [row]})
+            elif operation.get("op") == "update" and body.get("table") == "patient_health_coverage":
+                for row in self.coverage.values():
+                    if _matches(row, body["filters"]):
+                        row.update(body["set"])
+                results.append({"count": 1})
+            else:
+                results.append({"count": 1})
+        return {"results": results}
 
 
 class AccountStateTest(unittest.TestCase):
@@ -601,13 +640,16 @@ COVERAGE = {
     "coverage_start": "2026-01-01",
     "coverage_end": "2028-12-31",
 }
+COVERAGE_ID = "a11ce000-1111-4222-8333-444455556601"
 STORED_COVERAGE = {
+    "coverage_id": COVERAGE_ID,
     "patient_id": USER_ID,
     "health_plan_name": "Oxbridge PPO",
     "health_plan_id": "OXB-1005",
     "coverage_start": "2026-01-01",
     "coverage_end": "2028-12-31",
-    "coverage_list": [],
+    "coverage_rules": None,
+    "is_primary": True,
 }
 
 
@@ -877,7 +919,7 @@ class CoverageTest(unittest.TestCase):
         member["email"] = STORED
         return member
 
-    def test_a_member_records_and_replaces_coverage_without_removing_the_account(self) -> None:
+    def test_a_member_records_and_replaces_one_plan_without_removing_the_account(self) -> None:
         gaia = _Accounts([self._member(), _person(OFFICER_ID, OFFICER_TOKEN, "officer")])
         status, body = _call(
             self._app(gaia),
@@ -888,32 +930,48 @@ class CoverageTest(unittest.TestCase):
         )
         self.assertEqual(status, 201)
         self.assertEqual(body, STORED_COVERAGE)
-        self.assertEqual(gaia.calls[-1]["table"], "patient_health_coverage")
         self.assertEqual(gaia.calls[-1]["rows"][0]["health_plan_id"], "OXB-1005")
+        self.assertEqual(gaia.calls[-1]["rows"][0]["is_primary"], True)
         self.assertNotIn("OXB-1005", self.handler.messages[-1])
 
-        gaia.coverage[USER_ID] = STORED_COVERAGE
         again, again_body = _call(
             self._app(gaia),
             "PUT",
             f"/v1/accounts/{USER_ID}/coverage",
-            {**COVERAGE, "coverage_end": "2027-12-31"},
+            {**COVERAGE, "coverage_end": "2027-12-31", "is_primary": False},
             token=MEMBER_TOKEN,
         )
         self.assertEqual(again, 200)
+        self.assertEqual(again_body["coverage_id"], COVERAGE_ID)
         self.assertEqual(again_body["coverage_end"], "2027-12-31")
+        self.assertEqual(again_body["is_primary"], True)
         self.assertEqual(gaia.calls[-1]["set"]["coverage_end"], "2027-12-31")
         self.assertNotIn("patient_id", gaia.calls[-1]["set"])
+
+        second, second_body = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            {**COVERAGE, "health_plan_id": " OXB-2002 ", "coverage_rules": " Referral required "},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(second, 201)
+        self.assertEqual(second_body["health_plan_id"], "OXB-2002")
+        self.assertEqual(second_body["is_primary"], False)
+        self.assertEqual(second_body["coverage_rules"], "Referral required")
+        self.assertEqual(gaia.coverage[COVERAGE_ID]["health_plan_id"], "OXB-1005")
+        self.assertEqual(len(gaia.coverage), 2)
 
         removed, removed_body = _call(
             self._app(gaia),
             "DELETE",
-            f"/v1/accounts/{USER_ID}/coverage",
+            f"/v1/accounts/{USER_ID}/coverage/{second_body['coverage_id']}",
             token=MEMBER_TOKEN,
         )
         self.assertEqual((removed, removed_body), (204, None))
-        self.assertEqual(gaia.calls[-1]["table"], "patient_health_coverage")
-        self.assertNotIn("users", gaia.calls[-1]["table"])
+        self.assertEqual(gaia.calls[-1]["filters"][0]["column"], "coverage_id")
+        self.assertIn(COVERAGE_ID, gaia.coverage)
+        self.assertEqual(len(gaia.coverage), 1)
 
     def test_bad_coverage_and_other_callers_are_refused(self) -> None:
         gaia = _Accounts(
@@ -977,7 +1035,7 @@ class CoverageTest(unittest.TestCase):
         absent, absent_body = _call(
             self._app(gaia),
             "DELETE",
-            f"/v1/accounts/{USER_ID}/coverage",
+            f"/v1/accounts/{USER_ID}/coverage/{COVERAGE_ID}",
             token=MEMBER_TOKEN,
         )
         self.assertEqual(absent, 404)
@@ -1001,7 +1059,7 @@ class CoverageTest(unittest.TestCase):
         self.assertNotIn("OXB-1005", json.dumps(taken_body))
 
         gaia.write_error = None
-        gaia.coverage[USER_ID] = STORED_COVERAGE
+        gaia.coverage[COVERAGE_ID] = dict(STORED_COVERAGE)
         gaia.write_error = GaiaError(
             409,
             "constraint_violation",
@@ -1010,9 +1068,9 @@ class CoverageTest(unittest.TestCase):
         )
         replaced, replaced_body = _call(
             self._app(gaia),
-            "PUT",
-            f"/v1/accounts/{USER_ID}/coverage",
-            {**COVERAGE, "health_plan_id": "OXB-TAKEN"},
+            "PATCH",
+            f"/v1/accounts/{USER_ID}/coverage/{COVERAGE_ID}",
+            {"health_plan_id": "OXB-TAKEN"},
             token=MEMBER_TOKEN,
         )
         self.assertEqual(replaced, 409)
@@ -1057,7 +1115,7 @@ class CoverageTest(unittest.TestCase):
             409,
             "constraint_violation",
             "The statement violates a constraint.",
-            "patient_health_coverage_pkey",
+            "patient_health_coverage_plan_id_unique",
         )
         raced, raced_body = _call(
             self._app(gaia),
@@ -1066,16 +1124,15 @@ class CoverageTest(unittest.TestCase):
             COVERAGE,
             token=MEMBER_TOKEN,
         )
-        self.assertEqual(raced, 200)
-        self.assertEqual(raced_body["patient_id"], USER_ID)
-        self.assertEqual(gaia.calls[-1]["filters"], [{"column": "patient_id", "op": "eq", "value": USER_ID}])
-        self.assertIn("set", gaia.calls[-1])
-        self.assertNotIn("patient_health_coverage_pkey", json.dumps(raced_body))
+        self.assertEqual(raced, 409)
+        self.assertEqual(raced_body["error"]["code"], "plan_id_already_registered")
+        self.assertIn("rows", gaia.calls[-1])
+        self.assertNotIn("patient_health_coverage_plan_id_unique", json.dumps(raced_body))
 
         own, own_body = _call(
             self._app(gaia),
             "DELETE",
-            f"/v1/accounts/{OFFICER_ID}/coverage",
+            f"/v1/accounts/{OFFICER_ID}/coverage/{COVERAGE_ID}",
             token=OFFICER_TOKEN,
         )
         self.assertEqual(own, 403)
@@ -1084,7 +1141,7 @@ class CoverageTest(unittest.TestCase):
         stranger, stranger_body = _call(
             self._app(gaia),
             "DELETE",
-            f"/v1/accounts/{USER_ID}/coverage",
+            f"/v1/accounts/{USER_ID}/coverage/{COVERAGE_ID}",
             token=OFFICER_TOKEN,
         )
         self.assertEqual(stranger, 403)
@@ -1094,8 +1151,158 @@ class CoverageTest(unittest.TestCase):
         admin, admin_body = _call(
             self._app(gaia),
             "DELETE",
-            f"/v1/accounts/{OFFICER_ID}/coverage",
+            f"/v1/accounts/{OFFICER_ID}/coverage/{COVERAGE_ID}",
             token=ADMIN_TOKEN,
         )
         self.assertEqual(admin, 404)
         self.assertEqual(admin_body["error"]["code"], "coverage_not_found")
+
+    def test_one_plan_stays_primary_and_update_changes_only_the_given_fields(self) -> None:
+        gaia = _Accounts([self._member(), _person(ADMIN_ID, ADMIN_TOKEN, "admin")])
+        _status, first = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            {**COVERAGE, "is_primary": False},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(first["is_primary"], True)
+
+        _second_status, second = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            {**COVERAGE, "health_plan_id": "OXB-2002", "is_primary": True},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(second["is_primary"], True)
+        self.assertEqual(gaia.coverage[COVERAGE_ID]["is_primary"], False)
+        self.assertEqual(gaia.calls[-1]["operations"][0]["set"], {"is_primary": False})
+        self.assertEqual(gaia.calls[-1]["operations"][1]["op"], "insert")
+
+        switched, switched_body = _call(
+            self._app(gaia),
+            "PATCH",
+            f"/v1/accounts/{USER_ID}/coverage/{COVERAGE_ID}",
+            {"is_primary": True},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(switched, 200)
+        self.assertEqual(switched_body["is_primary"], True)
+        self.assertEqual(switched_body["health_plan_id"], "OXB-1005")
+        self.assertEqual(gaia.coverage[second["coverage_id"]]["is_primary"], False)
+        self.assertEqual(gaia.calls[-1]["operations"][1]["set"], {"is_primary": True})
+
+        untouched = [call for call in gaia.calls if "set" in call]
+        empty, empty_body = _call(
+            self._app(gaia),
+            "PATCH",
+            f"/v1/accounts/{USER_ID}/coverage/{COVERAGE_ID}",
+            {},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(empty, 200)
+        self.assertEqual(empty_body["coverage_rules"], None)
+        self.assertEqual([call for call in gaia.calls if "set" in call], untouched)
+
+        refused, refused_body = _call(
+            self._app(gaia),
+            "PATCH",
+            f"/v1/accounts/{USER_ID}/coverage/{COVERAGE_ID}",
+            {"is_primary": False},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(refused, 409)
+        self.assertEqual(refused_body["error"]["code"], "primary_coverage")
+        self.assertEqual(gaia.coverage[COVERAGE_ID]["is_primary"], True)
+
+        blocked, blocked_body = _call(
+            self._app(gaia),
+            "DELETE",
+            f"/v1/accounts/{USER_ID}/coverage/{COVERAGE_ID}",
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(blocked, 409)
+        self.assertEqual(blocked_body["error"]["code"], "primary_coverage")
+        self.assertIn(COVERAGE_ID, gaia.coverage)
+
+        moved, _moved_body = _call(
+            self._app(gaia),
+            "PATCH",
+            f"/v1/accounts/{USER_ID}/coverage/{second['coverage_id']}",
+            {"is_primary": True},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(moved, 200)
+        gone, gone_body = _call(
+            self._app(gaia),
+            "DELETE",
+            f"/v1/accounts/{USER_ID}/coverage/{COVERAGE_ID}",
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual((gone, gone_body), (204, None))
+        self.assertNotIn(COVERAGE_ID, gaia.coverage)
+        self.assertEqual(gaia.coverage[second["coverage_id"]]["is_primary"], True)
+
+        missing = "9e2a4f5d-4444-4555-8666-777788889999"
+        unknown, unknown_body = _call(
+            self._app(gaia),
+            "PATCH",
+            f"/v1/accounts/{missing}/coverage/{COVERAGE_ID}",
+            {"health_plan_name": "Other"},
+            token=ADMIN_TOKEN,
+        )
+        self.assertEqual(unknown, 404)
+        self.assertEqual(unknown_body["error"]["code"], "unknown_user")
+
+        collection, collection_body = _call(
+            self._app(gaia),
+            "DELETE",
+            f"/v1/accounts/{USER_ID}/coverage",
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(collection, 405)
+        self.assertEqual(collection_body["error"]["code"], "method_not_allowed")
+
+    def test_an_ended_plan_cannot_become_primary(self) -> None:
+        gaia = _Accounts([self._member()])
+        _status, current = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            COVERAGE,
+            token=MEMBER_TOKEN,
+        )
+        _ended_status, ended = _call(
+            self._app(gaia),
+            "PUT",
+            f"/v1/accounts/{USER_ID}/coverage",
+            {**COVERAGE, "health_plan_id": "OXB-2002", "coverage_end": "2026-11-24"},
+            token=MEMBER_TOKEN,
+        )
+        writes = [call for call in gaia.calls if "set" in call or "operations" in call]
+        refused, refused_body = _call(
+            self._app(gaia),
+            "PATCH",
+            f"/v1/accounts/{USER_ID}/coverage/{ended['coverage_id']}",
+            {"is_primary": True},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(refused, 409)
+        self.assertEqual(refused_body["error"]["code"], "coverage_ended")
+        self.assertNotIn("2026-11-24", json.dumps(refused_body))
+        self.assertEqual(gaia.coverage[current["coverage_id"]]["is_primary"], True)
+        self.assertEqual(gaia.coverage[ended["coverage_id"]]["is_primary"], False)
+        self.assertEqual([call for call in gaia.calls if "set" in call or "operations" in call], writes)
+
+        extended, extended_body = _call(
+            self._app(gaia),
+            "PATCH",
+            f"/v1/accounts/{USER_ID}/coverage/{ended['coverage_id']}",
+            {"is_primary": True, "coverage_end": "2026-11-25"},
+            token=MEMBER_TOKEN,
+        )
+        self.assertEqual(extended, 200)
+        self.assertEqual(extended_body["is_primary"], True)
+        self.assertEqual(extended_body["coverage_end"], "2026-11-25")
+        self.assertEqual(gaia.coverage[current["coverage_id"]]["is_primary"], False)

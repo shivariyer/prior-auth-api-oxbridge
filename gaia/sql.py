@@ -36,6 +36,7 @@ _CAST = {
     ColumnType.DATE: "date",
     ColumnType.TIMESTAMPTZ: "timestamptz",
     ColumnType.JSONB: "jsonb",
+    ColumnType.BOOLEAN: "boolean",
 }
 
 

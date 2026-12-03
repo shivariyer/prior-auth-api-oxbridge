@@ -716,6 +716,70 @@ SELECT pg_temp.assert_ok('apollo can remove coverage and the account', ARRAY[
   $$DELETE FROM app.users WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa42'$$
 ]);
 
+SELECT pg_temp.assert_fails(
+  'blank coverage rules are refused',
+  ARRAY[
+    $$INSERT INTO app.users (id, name, email, user_type)
+      VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa44', 'Rules Member', 'rules@example.com', 'member')$$,
+    $$INSERT INTO app.patient_health_coverage (
+      patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end, coverage_rules
+    ) VALUES (
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa44', 'Oxbridge PPO', 'OXB-1044', '2020-01-01', '2028-12-31', '   '
+    )$$
+  ],
+  '23514',
+  'coverage_rules_present'
+);
+
+SELECT pg_temp.assert_ok('the only plan becomes primary', ARRAY[
+  $$INSERT INTO app.users (id, name, email, user_type)
+    VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa45', 'Primary Member', 'primary@example.com', 'member')$$,
+  $$INSERT INTO app.patient_health_coverage (
+      patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end, is_primary
+    ) VALUES (
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa45', 'Oxbridge PPO', 'OXB-1045', '2020-01-01', '2028-12-31', false
+    )$$
+]);
+
+SELECT pg_temp.assert_ok('the only plan is primary after the write', ARRAY[
+  $q$DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM app.patient_health_coverage
+        WHERE health_plan_id = 'OXB-1045' AND is_primary
+      ) THEN
+        RAISE EXCEPTION 'the only plan was not primary';
+      END IF;
+    END
+    $$;$q$
+]);
+
+SELECT pg_temp.assert_ok('a member can have two plans and one primary', ARRAY[
+  $$INSERT INTO app.patient_health_coverage (
+      patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end, is_primary
+    ) VALUES (
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa45', 'Oxbridge HMO', 'OXB-1046', '2020-01-01', '2028-12-31', false
+    )$$
+]);
+
+SELECT pg_temp.assert_fails(
+  'two primary plans are refused',
+  ARRAY[$$UPDATE app.patient_health_coverage SET is_primary = true WHERE health_plan_id = 'OXB-1046'$$],
+  '23505',
+  'patient_health_coverage_one_primary'
+);
+
+SELECT pg_temp.assert_fails(
+  'deleting the primary leaves the member without one',
+  ARRAY[$$DELETE FROM app.patient_health_coverage WHERE health_plan_id = 'OXB-1045'$$],
+  '23514',
+  'coverage_one_primary'
+);
+
+SELECT pg_temp.assert_ok('a non-primary plan can be removed', ARRAY[
+  $$DELETE FROM app.patient_health_coverage WHERE health_plan_id = 'OXB-1046'$$
+]);
+
 RESET ROLE;
 
 DO $$

@@ -206,7 +206,8 @@ class ClientTest(unittest.TestCase):
                 "coverage_end": "2028-12-31",
             },
         )
-        self.assertIsNone(client.delete_coverage("example-session-token", user_id))
+        coverage_id = "a11ce000-1111-4222-8333-444455556601"
+        self.assertIsNone(client.delete_coverage("example-session-token", user_id, coverage_id))
         self.assertEqual(updated["name"], "Ada Byron")
         self.assertEqual(covered["health_plan_id"], "OXB-1005")
         self.assertEqual(seen[0].get_method(), "PATCH")
@@ -214,6 +215,10 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(seen[1].get_method(), "PUT")
         self.assertEqual(seen[1].full_url, f"http://apollo:8081/v1/accounts/{user_id}/coverage")
         self.assertEqual(seen[2].get_method(), "DELETE")
+        self.assertEqual(
+            seen[2].full_url,
+            f"http://apollo:8081/v1/accounts/{user_id}/coverage/{coverage_id}",
+        )
         self.assertIsNone(seen[2].data)
         self.assertEqual(seen[0].get_header("Authorization"), "Bearer example-session-token")
 

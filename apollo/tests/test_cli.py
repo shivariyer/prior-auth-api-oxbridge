@@ -282,7 +282,8 @@ class CliTest(unittest.TestCase):
                     "health_plan_id": "OXB-1005",
                     "coverage_start": "2026-01-01",
                     "coverage_end": "2028-12-31",
-                    "coverage_list": [],
+                    "coverage_rules": None,
+                    "is_primary": True,
                 },
             )
 
@@ -308,7 +309,7 @@ class CliTest(unittest.TestCase):
             opener=opener,
         )
         removed, removed_code = _run(
-            ["delete-coverage", user_id, "--token", "example-session-token"],
+            ["delete-coverage", user_id, "a11ce000-1111-4222-8333-444455556601", "--token", "example-session-token"],
             opener=opener,
         )
         self.assertEqual((updated_code, covered_code, removed_code), (0, 0, 0))
@@ -322,7 +323,10 @@ class CliTest(unittest.TestCase):
         self.assertEqual(seen[1]["url"], f"http://127.0.0.1:8081/v1/accounts/{user_id}/coverage")
         self.assertEqual(seen[1]["body"]["coverage_end"], "2028-12-31")
         self.assertEqual(seen[2]["method"], "DELETE")
-        self.assertEqual(seen[2]["url"], f"http://127.0.0.1:8081/v1/accounts/{user_id}/coverage")
+        self.assertEqual(
+            seen[2]["url"],
+            f"http://127.0.0.1:8081/v1/accounts/{user_id}/coverage/a11ce000-1111-4222-8333-444455556601",
+        )
         self.assertEqual(seen[2]["body"], None)
         self.assertEqual({call["authorization"] for call in seen}, {"Bearer example-session-token"})
         self.assertNotIn("example-session-token", updated)

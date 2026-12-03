@@ -68,14 +68,14 @@ Returns:
   - `approval_status` (`text`) — `pending`
   - `procedures` (array) — `line_number`, `code`, `code_system`, `units`, `decision` (`pending`)
   - `patient_id` (`uuid`) — the member's account id.
-  - `health_plan_id` (`text`)
+  - `health_plan_id` (`text`, nullable) — the member's primary plan id when that plan contains the date of service. Null when it does not, or when the member has no plan.
   - `patient_name` (`text`) — the member's account name.
   - `practice_name` (`text`) — the requester's practice name.
   - `requester_notes` (`text`, nullable)
   - `created_at` (`timestamptz`)
 - **422** `submission_invalid` — `error.code`, `error.message`, and `error.issues`. Each issue has `field`, `code`, and `message`. Every applicable code is included:
   - `patient_not_linked` — the patient is not on this office's list.
-  - `coverage_inactive` — the member has no coverage row, or the date of service falls outside a covered span.
+  - `coverage_inactive` — the member has no plan whose start and end contain the date of service.
   - `date_of_service_in_the_past` — the date is before today in the officer's timezone.
   - `date_of_service_too_far` — the date is more than 365 days after today in that timezone.
   - `diagnosis_invalid` — the value is not an ICD-10 shape, for example `M54.5`.
@@ -165,7 +165,7 @@ Returns:
 
 - **200** — one request when `id` is set. `{ "requests": [ ... ] }` when it is not. The list omits `events`. While a request is `pending` or `expired`, every procedure `decision` is `pending` and `denial_reason` is absent.
   - **Member** — `id` (`uuid`), `date_of_service` (`date`), `diagnosis` (`text`), `approval_status` (`text`), `procedures` (array of `line_number`, `code`, `code_system`, `units`, `decision`).
-  - **Officer** — the member fields, plus `patient_id` (`uuid`, the member's account id), `health_plan_id` (`text`, nullable; the member's plan id while a coverage row exists, null after that row is removed), `patient_name` (`text`, that member's account name), `practice_name` (`text`, the requester's practice name), `requester_notes` (`text`, nullable), `created_at` (`timestamptz`).
+  - **Officer** — the member fields, plus `patient_id` (`uuid`, the member's account id), `health_plan_id` (`text`, nullable; the primary plan id when that plan contains the date of service, otherwise null), `patient_name` (`text`, that member's account name), `practice_name` (`text`, the requester's practice name), `requester_notes` (`text`, nullable), `created_at` (`timestamptz`).
   - **Reviewer** — the officer fields, plus `assigned_to` (`uuid`, nullable), `assigned_date` (`timestamptz`, nullable), `last_reviewed_by` (`uuid`, nullable), `last_reviewed_at` (`timestamptz`, nullable), and `denial_reason` (`text`, nullable) on each procedure.
   - **Caller with `view_audit`** — the reviewer fields, and on a single request only, `events` (array), oldest first. Each event has `action` (`text`: `submitted`, `picked_up`, `reassigned`, `decided`, or `expired`), `actor_kind` (`text`: `user` or `system`), `actor_user_id` (`uuid`, nullable; null on the system `expired` step), `at` (`timestamptz`), `assigned_to` (`uuid`, nullable), `outcome` (`text`, nullable; set on `decided`), and on `decided` a `procedures` array of `line_number`, `decision`, and `denial_reason` when the caller also holds `view_denial_reason`. A caller without `view_audit` gets the same request with `events` absent. That is not a 403.
 - **401** — `error.code` `session_invalid`, `error.message`.
@@ -348,6 +348,7 @@ Identity. Base URL `http://apollo.localhost`.
 - [UpdateAccount](#updateaccount)
 - [DeleteAccount](#deleteaccount)
 - [SetCoverage](#setcoverage)
+- [UpdateCoverage](#updatecoverage)
 - [DeleteCoverage](#deletecoverage)
 - [DisableAccount](#disableaccount)
 - [EnableAccount](#enableaccount)
@@ -362,7 +363,7 @@ Identity. Base URL `http://apollo.localhost`.
 
 `POST /v1/accounts`
 
-Creates an enabled account. The stored name is trimmed and cannot be blank. The stored email is trimmed and lowercased. The stored user type is `member`, unless an admin sends another type. An officer also needs a practice name and a timezone. Any other type leaves those null. No coverage row is written. The new account id is the patient id a later [SetCoverage](#setcoverage) call uses when the account is a member. A member can log in, with the member permission list, before that coverage row exists.
+Creates an enabled account. The stored name is trimmed and cannot be blank. The stored email is trimmed and lowercased. The stored user type is `member`, unless an admin sends another type. An officer also needs a practice name and a timezone. Any other type leaves those null. No coverage row is written. The new account id is the patient id a later [SetCoverage](#setcoverage) call uses when the account is a member. A member can log in, with the member permission list, before any coverage row exists.
 
 No `Authorization` header means the caller is registering themselves. An admin's bearer token creates the account in the body and leaves the admin's session as it is. A missing, unknown, revoked, or expired token is **401** `session_invalid` and creates nothing. A disabled admin is **403** `account_disabled`. Any other signed-in caller is **403** `permission_denied`, and the email is not looked up.
 
@@ -470,9 +471,9 @@ Content-Type: application/json
 
 `DELETE /v1/accounts/{user_id}`
 
-Requires an admin's bearer token. The path may name the caller's own account. Deletes that account. When the account has a coverage row, that row is deleted in the same transaction, before the account. The coverage delete is kept only when the account delete commits. An officer or reviewer whose patient list is empty loses that `patients` row in the same transaction.
+Requires an admin's bearer token. The path may name the caller's own account. Deletes that account. Every coverage row for the account is deleted in the same transaction, before the account. Those coverage deletes are kept only when the account delete commits. An officer or reviewer whose patient list is empty loses that `patients` row in the same transaction.
 
-The account stays, and so does its coverage row, when a request names the account, a workflow row names it, its own patient list is non-empty, or its id is on an officer or reviewer list. A request names the account as `patient_id`, `requester_id`, or `last_reviewed_by`. Apollo does not read `requests`. The database refuses the account delete, and the transaction rolls the coverage delete back with it.
+The account stays, and so does every coverage row, when a request names the account, a workflow row names it, its own patient list is non-empty, or its id is on an officer or reviewer list. A request names the account as `patient_id`, `requester_id`, or `last_reviewed_by`. Apollo does not read `requests`. The database refuses the account delete, and the transaction rolls the coverage deletes back with it.
 
 Arguments:
 
@@ -484,7 +485,7 @@ Returns:
 - **401** `session_invalid` — `error.code`, `error.message`.
 - **403** — `error.code`, `error.message`. The caller is not an admin.
 - **404** — `error.code`, `error.message`. Unknown `user_id`.
-- **409** `account_in_use` — `error.code`, `error.message`. A request or a workflow row names the account, its own patient list is non-empty, or its id is on an officer or reviewer list. Nothing is deleted.
+- **409** `account_in_use` — `error.code`, `error.message`. A request or a workflow row names the account, its own patient list is non-empty, or its id is on an officer or reviewer list. Nothing is deleted, including coverage.
 
 Example call:
 
@@ -504,25 +505,28 @@ HTTP/1.1 204 No Content
 
 `PUT /v1/accounts/{user_id}/coverage`
 
-The caller is that member, or an admin. Writes the one coverage row for that member. The path id is the patient id. The body has no patient id. The first call inserts the row and returns **201**. A later call replaces that same row and returns **200**. Both return the stored coverage.
+The caller is that member, or an admin. Writes one plan for that member. The path id is the patient id. The body has no patient id and no coverage id. The plan is identified by `health_plan_id`. The first call for that plan id inserts the row and returns **201**. A later call replaces that same row and returns **200**. Other plans for the member stay. Both return the stored plan.
 
-`coverage_end` is required on the primary span and on every extra span. An omitted `coverage_list` is stored as `[]`. A missing or null end, an end before the start, or an extra span that is not the four-field shape, is **400** `invalid_coverage`. A plan id already stored on another member's row is **409** `plan_id_already_registered`. Saving this row's own plan id is the update.
+The plan name, plan id, start, and end are required. `coverage_end` is on or after `coverage_start`. A missing or null end, an end before the start, or a blank name, plan id, or rules text is **400** `invalid_coverage`. A plan id already stored on another row is **409** `plan_id_already_registered`. Saving this row's own plan id is the update.
+
+`is_primary` may be sent. `true` makes this plan the primary and clears the previous primary in the same write. Omitted or `false` leaves the current primary in place, except when this insert is the member's only plan: that row is stored as primary.
 
 A caller who is neither this account nor an admin is **403** `permission_denied`, and the target is not read. The account itself is refused the same way when it is not a member. An admin naming an unknown id gets **404** `unknown_user`. An admin naming an account that is not a member gets **409** `coverage_member`.
 
 Arguments:
 
-- `user_id` (path, required) — the member whose coverage this is.
+- `user_id` (path, required) — the member whose plan this is.
 - `health_plan_name` (`text`, required) — trimmed and non-empty.
 - `health_plan_id` (`text`, required) — trimmed and non-empty. Unique across coverage rows.
 - `coverage_start` (`date`, required) — `YYYY-MM-DD`.
 - `coverage_end` (`date`, required) — `YYYY-MM-DD`, on or after `coverage_start`.
-- `coverage_list` (array, optional) — extra spans. Each object has `health_plan_name`, `health_plan_id`, `coverage_start`, and `coverage_end`, with the same rules. No other keys.
+- `coverage_rules` (`text`, optional) — rules, scope, and restrictions. Omitted or null stores null. Blank is refused.
+- `is_primary` (`boolean`, optional) — `true` makes this plan the primary. Omitted means the same as `false`, except for the member's only plan.
 
 Returns:
 
-- **201** — the row was inserted. `patient_id` (`uuid`), `health_plan_name` (`text`), `health_plan_id` (`text`), `coverage_start` (`date`), `coverage_end` (`date`), `coverage_list` (array).
-- **200** — the existing row was replaced. The same body as **201**.
+- **201** — the row was inserted. `coverage_id` (`uuid`), `patient_id` (`uuid`), `health_plan_name` (`text`), `health_plan_id` (`text`), `coverage_start` (`date`), `coverage_end` (`date`), `coverage_rules` (`text`, nullable), `is_primary` (`boolean`).
+- **200** — the existing row for that plan id was replaced. The same body as **201**.
 - **400** `invalid_coverage` — `error.code`, `error.message`.
 - **401** `session_invalid` — `error.code`, `error.message`.
 - **403** `account_disabled` — `error.code`, `error.message`. The caller's own account is disabled.
@@ -543,7 +547,9 @@ Content-Type: application/json
   "health_plan_name": "Oxbridge PPO",
   "health_plan_id": "OXB-1005",
   "coverage_start": "2026-01-01",
-  "coverage_end": "2028-12-31"
+  "coverage_end": "2028-12-31",
+  "coverage_rules": "Office visits and imaging require prior authorization.",
+  "is_primary": true
 }
 ```
 
@@ -554,26 +560,97 @@ HTTP/1.1 201 Created
 Content-Type: application/json
 
 {
+  "coverage_id": "a11ce000-1111-4222-8333-444455556601",
   "patient_id": "5e6f7081-9999-4aaa-8bbb-222233334444",
   "health_plan_name": "Oxbridge PPO",
   "health_plan_id": "OXB-1005",
   "coverage_start": "2026-01-01",
   "coverage_end": "2028-12-31",
-  "coverage_list": []
+  "coverage_rules": "Office visits and imaging require prior authorization.",
+  "is_primary": true
+}
+```
+
+### UpdateCoverage
+
+`PATCH /v1/accounts/{user_id}/coverage/{coverage_id}`
+
+The caller is that member, or an admin. Changes one existing plan. The call does not insert a row. Only the fields present in the body are written. A field that is omitted stays as stored. A body with none of the coverage fields writes nothing and returns the stored row.
+
+`is_primary` true makes this plan the primary and clears the previous primary in the same write. The plan's `coverage_end`, after any end date in this body, must be today or later in UTC. An earlier end is **409** `coverage_ended`, and the current primary stays. Sending `false` for the member's only plan does not stick: that row stays primary. Sending `false` for the primary while another plan exists is **409** `primary_coverage`.
+
+A missing or null end, an end before the start, or a blank name, plan id, or rules text is **400** `invalid_coverage`. The start and end are checked together with the stored value of whichever date was omitted. A plan id already stored on another row is **409** `plan_id_already_registered`. Saving this row's own plan id changes nothing.
+
+A caller who is neither this account nor an admin is **403** `permission_denied`, and the target is not read. The account itself is refused the same way when it is not a member. An admin naming an unknown account gets **404** `unknown_user`. A coverage id that is not one of that member's rows is **404** `coverage_not_found`.
+
+Arguments:
+
+- `user_id` (path, required) — the member who owns the plan.
+- `coverage_id` (path, required) — the plan row to change.
+- `health_plan_name` (`text`) — trimmed and non-empty.
+- `health_plan_id` (`text`) — trimmed and non-empty. Unique across coverage rows.
+- `coverage_start` (`date`) — `YYYY-MM-DD`.
+- `coverage_end` (`date`) — `YYYY-MM-DD`, on or after the start.
+- `coverage_rules` (`text`, nullable) — rules, scope, and restrictions. Null clears them. Blank is refused.
+- `is_primary` (`boolean`) — `true` makes this plan the primary.
+
+Returns:
+
+- **200** — the stored row. `coverage_id` (`uuid`), `patient_id` (`uuid`), `health_plan_name` (`text`), `health_plan_id` (`text`), `coverage_start` (`date`), `coverage_end` (`date`), `coverage_rules` (`text`, nullable), `is_primary` (`boolean`).
+- **400** `invalid_coverage` — `error.code`, `error.message`.
+- **401** `session_invalid` — `error.code`, `error.message`.
+- **403** `account_disabled` — `error.code`, `error.message`. The caller's own account is disabled.
+- **403** `permission_denied` — `error.code`, `error.message`. The caller is neither this member nor an admin.
+- **404** `unknown_user` — `error.code`, `error.message`.
+- **404** `coverage_not_found` — `error.code`, `error.message`.
+- **409** `coverage_member` — `error.code`, `error.message`. The account is not a member.
+- **409** `plan_id_already_registered` — `error.code`, `error.message`.
+- **409** `coverage_ended` — `error.code`, `error.message`. `is_primary` is true, this plan is not the primary, and its end date is before today in UTC.
+- **409** `primary_coverage` — `error.code`, `error.message`. This plan is primary, another plan exists, and the body sets `is_primary` to `false`.
+
+Example call. This makes an existing plan the primary and leaves its dates and rules as stored.
+
+```http
+PATCH /v1/accounts/5e6f7081-9999-4aaa-8bbb-222233334444/coverage/a11ce000-1111-4222-8333-444455556601 HTTP/1.1
+Host: apollo.localhost
+Authorization: Bearer example-session-token
+Content-Type: application/json
+
+{ "is_primary": true }
+```
+
+Example return:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{
+  "coverage_id": "a11ce000-1111-4222-8333-444455556601",
+  "patient_id": "5e6f7081-9999-4aaa-8bbb-222233334444",
+  "health_plan_name": "Oxbridge PPO",
+  "health_plan_id": "OXB-1005",
+  "coverage_start": "2026-01-01",
+  "coverage_end": "2028-12-31",
+  "coverage_rules": "Office visits and imaging require prior authorization.",
+  "is_primary": true
 }
 ```
 
 ### DeleteCoverage
 
-`DELETE /v1/accounts/{user_id}/coverage`
+`DELETE /v1/accounts/{user_id}/coverage/{coverage_id}`
 
-The caller is that member, or an admin. Deletes that member's coverage row and leaves the account. A request that names the member stays. An officer or reviewer list that contains the member keeps that id. The next save of such a list needs the coverage row back, or that id taken off the list.
+The caller is that member, or an admin. Deletes that one plan and leaves the account and the member's other plans. A request that names the member stays. An officer or reviewer list that contains the member keeps that id. The next save of such a list needs at least one coverage row for that member, or that id taken off the list.
 
-A caller who is neither this account nor an admin is **403** `permission_denied`, and the target is not read. The account itself is refused the same way when it is not a member. An admin naming an unknown id gets **404** `unknown_user`. An account with no coverage row gets **404** `coverage_not_found`.
+Deleting the primary plan while another plan exists is **409** `primary_coverage`. The caller first marks another plan as primary with [UpdateCoverage](#updatecoverage), then deletes this one. Deleting the member's only plan leaves the member with no coverage. Deleting a plan that is not primary leaves the current primary in place.
+
+A caller who is neither this account nor an admin is **403** `permission_denied`, and the target is not read. The account itself is refused the same way when it is not a member. An admin naming an unknown account gets **404** `unknown_user`. A coverage id that is not one of that member's rows is **404** `coverage_not_found`.
 
 Arguments:
 
-- `user_id` (path, required) — the member whose coverage row to remove.
+- `user_id` (path, required) — the member who owns the plan.
+- `coverage_id` (path, required) — the plan row to remove.
 
 Returns:
 
@@ -583,11 +660,12 @@ Returns:
 - **403** `permission_denied` — `error.code`, `error.message`. The caller is neither this account nor an admin.
 - **404** `unknown_user` — `error.code`, `error.message`.
 - **404** `coverage_not_found` — `error.code`, `error.message`.
+- **409** `primary_coverage` — `error.code`, `error.message`. This plan is primary and another plan exists.
 
 Example call:
 
 ```http
-DELETE /v1/accounts/5e6f7081-9999-4aaa-8bbb-222233334444/coverage HTTP/1.1
+DELETE /v1/accounts/5e6f7081-9999-4aaa-8bbb-222233334444/coverage/a11ce000-1111-4222-8333-444455556601 HTTP/1.1
 Host: apollo.localhost
 Authorization: Bearer example-session-token
 ```
@@ -782,7 +860,7 @@ Content-Type: application/json
 
 `PUT /v1/users/{user_id}/permissions`
 
-Permission: `manage_permissions`. Sets this user's type and the links that type requires. The permission list itself comes from the `permissions` row for the type, not from this body. Name and email are changed with [UpdateAccount](#updateaccount), not here. A member has no practice name, timezone, or patient list: the member's account id is the patient id. A member who has a coverage row stays a member. Each patient id is a member account that already has a coverage row.
+Permission: `manage_permissions`. Sets this user's type and the links that type requires. The permission list itself comes from the `permissions` row for the type, not from this body. Name and email are changed with [UpdateAccount](#updateaccount), not here. A member has no practice name, timezone, or patient list: the member's account id is the patient id. A member who has a coverage row stays a member. Each patient id is a member account that already has at least one coverage row.
 
 Arguments:
 
@@ -790,7 +868,7 @@ Arguments:
 - `user_type` (`text`, required) — `member`, `officer`, `reviewer`, or `admin`.
 - `practice_name` (`text`, required for `officer`) — must not be sent for the other types.
 - `timezone` (`text`, required for `officer`) — an IANA timezone. Must not be sent for the other types.
-- `patient_ids` (`uuid[]`, required for `officer` and `reviewer`) — member account ids. For an officer, members this office may submit for. For a reviewer, members they treat. Empty when a reviewer treats nobody. Must not be sent for `member` or `admin`. Each id already has a coverage row.
+- `patient_ids` (`uuid[]`, required for `officer` and `reviewer`) — member account ids. For an officer, members this office may submit for. For a reviewer, members they treat. Empty when a reviewer treats nobody. Must not be sent for `member` or `admin`. Each id already has at least one coverage row.
 
 Returns:
 
@@ -1142,7 +1220,7 @@ Content-Type: application/json
 
 `POST /v1/rows/delete`
 
-Apollo only. Deletes `patients`, `users`, or `patient_health_coverage` rows chosen by filters. A request, a workflow row, or a permission list cannot be deleted. Only an admin may delete a `users` row; Apollo checks the session before it calls this. A `users` row that a request or a workflow row names, whose own patient list is non-empty, or whose id is on another patient list, is refused by the database. [DeleteAccount](#deleteaccount) deletes the coverage row and then the account in one transaction, so a refused account delete leaves the coverage row.
+Apollo only. Deletes `patients`, `users`, or `patient_health_coverage` rows chosen by filters. A request, a workflow row, or a permission list cannot be deleted. Only an admin may delete a `users` row; Apollo checks the session before it calls this. A `users` row that a request or a workflow row names, whose own patient list is non-empty, or whose id is on another patient list, is refused by the database. [DeleteAccount](#deleteaccount) deletes every coverage row for the account and then the account in one transaction, so a refused account delete leaves every coverage row.
 
 Arguments:
 
@@ -1193,7 +1271,7 @@ Arguments:
 
 - `operations` (array, required) — each object has `op` (`text`, required: `select`, `insert`, `update`, or `delete`) and the arguments of that operation. The operations run in order in one database transaction. A constraint failure or a `require_count` mismatch rolls the whole transaction back. The response is the per-operation results in order.
 
-[SubmitRequest](#submitrequest), a `decide` [UpdateRequest](#updaterequest), [SetPermissions](#setpermissions), [DeleteAccount](#deleteaccount), and expiry use this call. [DeleteAccount](#deleteaccount) deletes the coverage row, then an empty patient list, then the account. A refused account delete rolls the coverage delete back.
+[SubmitRequest](#submitrequest), a `decide` [UpdateRequest](#updaterequest), [SetPermissions](#setpermissions), [DeleteAccount](#deleteaccount), and expiry use this call. [DeleteAccount](#deleteaccount) deletes every coverage row for the account, then an empty patient list, then the account. A refused account delete rolls the coverage deletes back.
 
 Returns:
 
