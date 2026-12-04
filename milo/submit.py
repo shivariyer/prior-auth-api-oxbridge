@@ -9,18 +9,18 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from gaia.client import GaiaClient, GaiaError
 
-from milo.apollo import ApolloClient, ApolloError
+from milo.apollo import ApolloClient
+from milo.common import _UUID, _calendar_date, _caller, _select, _stamp
 from milo.errors import failure
 
 _FIELDS = frozenset({"patient_id", "diagnosis", "date_of_service", "requester_notes", "procedures"})
 _PROCEDURE_FIELDS = frozenset({"code", "code_system", "units"})
-_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _DIAGNOSIS = re.compile(r"^[A-Z][0-9][0-9A-Z](\.[0-9A-Z]{1,4})?$")
 _CPT = re.compile(r"^[0-9]{5}$")
 _HCPCS = re.compile(r"^[A-V][0-9]{4}$")
@@ -72,38 +72,6 @@ def submit_request(
     if issues:
         return _rejected(issues)
     return _create(gaia, caller, parsed, key, now, parsed.pop("_plans"))
-
-
-def _caller(apollo: ApolloClient, authorization: str | None) -> dict[str, Any] | tuple[int, dict[str, Any]]:
-    """The Apollo session for this bearer token.
-
-    A missing token is 401 with no call. Apollo's 401 and 403 are returned as
-    Apollo sent them. A profile that is not a session is 500.
-    """
-    token = _bearer(authorization)
-    if token is None:
-        return failure(401, "session_invalid", "This session is not valid.")
-    try:
-        found = apollo.resolve(token)
-    except ApolloError as exc:
-        if exc.status in (401, 403):
-            return exc.status, exc.body()
-        return failure(500, "internal_error", "The request could not be completed.")
-    if not isinstance(found, dict):
-        return failure(500, "internal_error", "The request could not be completed.")
-    user_id = found.get("user_id")
-    permissions = found.get("permissions")
-    if not isinstance(user_id, str) or _UUID.fullmatch(user_id.lower()) is None:
-        return failure(500, "internal_error", "The request could not be completed.")
-    if not isinstance(permissions, list) or not all(isinstance(code, str) for code in permissions):
-        return failure(500, "internal_error", "The request could not be completed.")
-    return {
-        "user_id": user_id.lower(),
-        "permissions": permissions,
-        "practice_name": found.get("practice_name"),
-        "timezone": found.get("timezone"),
-        "patient_ids": found.get("patient_ids"),
-    }
 
 
 def _office(caller: dict[str, Any]) -> dict[str, Any] | tuple[int, dict[str, Any]]:
@@ -474,33 +442,30 @@ def _existing_request(
     The key is scoped to ``requester_id``. No row means the key was never
     stored, including after a refused call.
     """
-    try:
-        found = gaia.select(
-            {
-                "table": "requests",
-                "columns": [
-                    "id",
-                    "patient_id",
-                    "diagnosis",
-                    "date_of_service",
-                    "coverage_id",
-                    "coverage_note",
-                    "requester_notes",
-                    "procedures",
-                    "approval_status",
-                    "created_at",
-                ],
-                "filters": [
-                    {"column": "requester_id", "op": "eq", "value": requester_id},
-                    {"column": "idempotency_key", "op": "eq", "value": key},
-                ],
-                "limit": 1,
-            }
-        )
-    except GaiaError:
-        return failure(500, "internal_error", "The request could not be completed.")
-    rows = _rows(found)
-    if rows is None or len(rows) > 1:
+    rows = _select(
+        gaia,
+        "requests",
+        [
+            "id",
+            "patient_id",
+            "diagnosis",
+            "date_of_service",
+            "coverage_id",
+            "coverage_note",
+            "requester_notes",
+            "procedures",
+            "approval_status",
+            "created_at",
+        ],
+        [
+            {"column": "requester_id", "op": "eq", "value": requester_id},
+            {"column": "idempotency_key", "op": "eq", "value": key},
+        ],
+        limit=1,
+    )
+    if isinstance(rows, tuple):
+        return rows
+    if len(rows) > 1:
         return failure(500, "internal_error", "The request could not be completed.")
     if not rows:
         return None
@@ -514,20 +479,15 @@ def _plans(gaia: GaiaClient, patient_id: str) -> list[dict[str, Any]] | tuple[in
     ``coverage_end``, or between them. The primary flag chooses which id the
     response reports.
     """
-    try:
-        found = gaia.select(
-            {
-                "table": "patient_health_coverage",
-                "columns": ["coverage_id", "health_plan_id", "coverage_start", "coverage_end", "is_primary"],
-                "filters": [{"column": "patient_id", "op": "eq", "value": patient_id}],
-                "limit": 50,
-            }
-        )
-    except GaiaError:
-        return failure(500, "internal_error", "The request could not be completed.")
-    rows = _rows(found)
-    if rows is None:
-        return failure(500, "internal_error", "The request could not be completed.")
+    rows = _select(
+        gaia,
+        "patient_health_coverage",
+        ["coverage_id", "health_plan_id", "coverage_start", "coverage_end", "is_primary"],
+        [{"column": "patient_id", "op": "eq", "value": patient_id}],
+        limit=50,
+    )
+    if isinstance(rows, tuple):
+        return rows
     plans: list[dict[str, Any]] = []
     for row in rows:
         start = _calendar_date(row.get("coverage_start"))
@@ -550,19 +510,16 @@ def _plans(gaia: GaiaClient, patient_id: str) -> list[dict[str, Any]] | tuple[in
 
 def _patient_name(gaia: GaiaClient, patient_id: str) -> str | tuple[int, dict[str, Any]]:
     """The member's account name. It is read for the response and is not stored on the request."""
-    try:
-        found = gaia.select(
-            {
-                "table": "users",
-                "columns": ["name"],
-                "filters": [{"column": "id", "op": "eq", "value": patient_id}],
-                "limit": 1,
-            }
-        )
-    except GaiaError:
-        return failure(500, "internal_error", "The request could not be completed.")
-    rows = _rows(found)
-    if rows is None or len(rows) != 1 or not isinstance(rows[0].get("name"), str):
+    rows = _select(
+        gaia,
+        "users",
+        ["name"],
+        [{"column": "id", "op": "eq", "value": patient_id}],
+        limit=1,
+    )
+    if isinstance(rows, tuple):
+        return rows
+    if len(rows) != 1 or not isinstance(rows[0].get("name"), str):
         return failure(500, "internal_error", "The request could not be completed.")
     return rows[0]["name"]
 
@@ -594,19 +551,16 @@ def _stored_plan_id(gaia: GaiaClient, coverage_id: str | None) -> str | None | t
     """
     if coverage_id is None:
         return None
-    try:
-        found = gaia.select(
-            {
-                "table": "patient_health_coverage",
-                "columns": ["health_plan_id"],
-                "filters": [{"column": "coverage_id", "op": "eq", "value": coverage_id}],
-                "limit": 1,
-            }
-        )
-    except GaiaError:
-        return failure(500, "internal_error", "The request could not be completed.")
-    rows = _rows(found)
-    if rows is None or len(rows) > 1:
+    rows = _select(
+        gaia,
+        "patient_health_coverage",
+        ["health_plan_id"],
+        [{"column": "coverage_id", "op": "eq", "value": coverage_id}],
+        limit=1,
+    )
+    if isinstance(rows, tuple):
+        return rows
+    if len(rows) > 1:
         return failure(500, "internal_error", "The request could not be completed.")
     if not rows:
         return None
@@ -678,16 +632,6 @@ def _inserted_request(written: object) -> dict[str, Any] | None:
     return rows[0]
 
 
-def _rows(selected: object) -> list[dict[str, Any]] | None:
-    """The rows of a Gaia select, or ``None`` when the result is not that shape."""
-    if not isinstance(selected, dict):
-        return None
-    rows = selected.get("rows")
-    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-        return None
-    return rows
-
-
 def _local_today(timezone_name: str, now: datetime) -> date | tuple[int, dict[str, Any]]:
     """Today's calendar date in the officer's timezone.
 
@@ -701,19 +645,6 @@ def _local_today(timezone_name: str, now: datetime) -> date | tuple[int, dict[st
     return now.astimezone(zone).date()
 
 
-def _calendar_date(value: object) -> date | None:
-    """A ``YYYY-MM-DD`` date. ``2026-02-31`` and any other form return ``None``."""
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = date.fromisoformat(value)
-    except ValueError:
-        return None
-    if parsed.isoformat() != value:
-        return None
-    return parsed
-
-
 def _idempotency_key(value: str | None) -> str | None:
     """The idempotency key, or ``None`` when the header is missing or blank.
 
@@ -725,21 +656,6 @@ def _idempotency_key(value: str | None) -> str | None:
     if key == "":
         return None
     return key
-
-
-def _bearer(authorization: str | None) -> str | None:
-    """The token from an ``Authorization: Bearer`` header, or ``None``."""
-    if authorization is None:
-        return None
-    scheme, separator, token = authorization.partition(" ")
-    if separator != " " or scheme.lower() != "bearer" or token == "" or " " in token:
-        return None
-    return token
-
-
-def _stamp(now: datetime) -> str:
-    """``now`` as a UTC timestamp with a ``Z``. The request and its first step share it."""
-    return now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _issue(field: str, code: str, message: str) -> dict[str, str]:

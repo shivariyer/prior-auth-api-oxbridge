@@ -249,6 +249,38 @@ class CliTest(unittest.TestCase):
         self.assertNotIn(TOKEN, stderr)
         self.assertNotIn(NOTES, stderr)
 
+    def test_list_sends_the_filters_and_view_reads_one_request(self) -> None:
+        seen: dict[str, Any] = {}
+
+        def opener(request: Any, timeout: int = 30) -> _Response:
+            seen["url"] = request.full_url
+            seen["method"] = request.get_method()
+            seen["authorization"] = request.get_header("Authorization")
+            seen["data"] = request.data
+            if request.full_url.endswith(PATIENT):
+                return _Response(200, {"id": PATIENT, "approval_status": "pending"})
+            return _Response(200, {"requests": [{"id": PATIENT, "approval_status": "pending"}]})
+
+        stdout, code = _run(
+            ["list", "--approval-status", "pending", "--limit", "1", "--token", TOKEN],
+            opener=opener,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout), [{"id": PATIENT, "approval_status": "pending"}])
+        self.assertNotIn(TOKEN, stdout)
+        self.assertEqual(seen["method"], "GET")
+        self.assertEqual(seen["authorization"], f"Bearer {TOKEN}")
+        self.assertIsNone(seen["data"])
+        self.assertIn("/v1/authorizations?", seen["url"])
+        self.assertIn("approval_status=pending", seen["url"])
+        self.assertIn("limit=1", seen["url"])
+
+        one, one_code = _run(["view", PATIENT, "--token", TOKEN], opener=opener)
+        self.assertEqual(one_code, 0)
+        self.assertEqual(json.loads(one), {"id": PATIENT, "approval_status": "pending"})
+        self.assertEqual(seen["url"], f"http://127.0.0.1:8082/v1/authorizations/{PATIENT}")
+        self.assertNotIn(TOKEN, one)
+
     def test_an_unreachable_milo_names_no_address(self) -> None:
         def opener(request: Any, timeout: int = 30) -> _Response:
             raise urllib.error.URLError("connection refused")

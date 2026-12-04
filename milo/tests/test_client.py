@@ -89,6 +89,28 @@ class ClientTest(unittest.TestCase):
         MiloClient("http://milo:8082", opener).submit(TOKEN, {"patient_id": PATIENT, "procedures": []})
         self.assertIsNone(seen["idempotency_key"])
 
+    def test_list_and_view_send_get_and_the_bearer_token(self) -> None:
+        seen: dict[str, Any] = {}
+
+        def opener(request: Any, timeout: int = 30) -> _Response:
+            seen["url"] = request.full_url
+            seen["method"] = request.get_method()
+            seen["authorization"] = request.get_header("Authorization")
+            seen["data"] = request.data
+            if request.full_url.endswith(PATIENT):
+                return _Response(200, {"id": PATIENT, "approval_status": "pending"})
+            return _Response(200, {"requests": []})
+
+        client = MiloClient("http://milo:8082", opener)
+        listed = client.list_requests(TOKEN, [("approval_status", "pending")])
+        viewed = client.view_request(TOKEN, PATIENT)
+        self.assertEqual(listed, {"requests": []})
+        self.assertEqual(viewed["id"], PATIENT)
+        self.assertEqual(seen["url"], f"http://milo:8082/v1/authorizations/{PATIENT}")
+        self.assertEqual(seen["method"], "GET")
+        self.assertEqual(seen["authorization"], f"Bearer {TOKEN}")
+        self.assertIsNone(seen["data"])
+
     def test_a_refusal_keeps_every_issue_and_not_the_token(self) -> None:
         issue = {
             "field": "procedures[0].units",

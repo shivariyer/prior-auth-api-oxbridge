@@ -1,7 +1,8 @@
 """HTTP entrypoint for Milo.
 
 ``GET /healthz`` only checks that the process is up. It does not call Apollo
-or Gaia. ``POST /v1/authorizations`` files one request.
+or Gaia. ``POST /v1/authorizations`` files one request. ``GET`` on that path,
+and ``GET /v1/authorizations/{id}``, read requests.
 Logs record the method, path, status, and error code. They do not
 record bearer tokens, patient names, requester notes, or denial reasons.
 """
@@ -25,6 +26,7 @@ from gaia.client import GaiaClient, client_from_environ
 from milo.apollo import ApolloClient
 from milo.errors import failure
 from milo.submit import submit_request
+from milo.view import view_request
 
 
 logger = logging.getLogger("milo.http")
@@ -112,6 +114,14 @@ class App:
         if method == "GET" and path == "/healthz":
             return 200, {"ok": True}
         if path == "/v1/authorizations":
+            if method == "GET":
+                return view_request(
+                    self.gaia,
+                    self.apollo,
+                    _header(environ, "AUTHORIZATION"),
+                    None,
+                    environ.get("QUERY_STRING", ""),
+                )
             if method != "POST":
                 return failure(405, "method_not_allowed", "The method is not allowed for this route.")
             try:
@@ -128,6 +138,17 @@ class App:
                 body,
                 body_error=body_error,
                 now=self.clock(),
+            )
+        request_id = _request_id(path)
+        if request_id is not None:
+            if method != "GET":
+                return failure(405, "method_not_allowed", "The method is not allowed for this route.")
+            return view_request(
+                self.gaia,
+                self.apollo,
+                _header(environ, "AUTHORIZATION"),
+                request_id,
+                environ.get("QUERY_STRING", ""),
             )
         if path in _PATHS:
             return failure(405, "method_not_allowed", "The method is not allowed for this route.")
@@ -163,6 +184,17 @@ def serve(app: App, host: str, port: int) -> None:
         server.serve_forever()
     finally:
         server.server_close()
+
+
+def _request_id(path: str) -> str | None:
+    """The id in ``/v1/authorizations/{id}``. A trailing slash or extra segment is not an id."""
+    prefix = "/v1/authorizations/"
+    if not path.startswith(prefix):
+        return None
+    request_id = path[len(prefix):]
+    if request_id == "" or "/" in request_id:
+        return None
+    return request_id
 
 
 def _utcnow() -> datetime:

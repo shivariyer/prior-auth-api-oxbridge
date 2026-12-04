@@ -484,7 +484,7 @@ class SubmitRequestTest(unittest.TestCase):
         self.assertEqual(self.store.calls, [])
 
     def test_another_method_on_the_route_is_not_allowed(self) -> None:
-        status, body = _call(self.app, method="GET")
+        status, body = _call(self.app, method="PUT")
         self.assertEqual(status, 405)
         self.assertEqual(body["error"]["code"], "method_not_allowed")
         self.assertEqual(self.sessions.tokens, [])

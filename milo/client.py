@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from typing import Any
@@ -38,7 +39,7 @@ class MiloError(Exception):
 
 
 class MiloClient:
-    """Health and SubmitRequest."""
+    """Health, SubmitRequest, and ViewRequest."""
 
     def __init__(self, base_url: str, opener: Opener = urllib.request.urlopen) -> None:
         self.base_url = base_url.rstrip("/")
@@ -59,6 +60,18 @@ class MiloClient:
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         return self._request("POST", "/v1/authorizations", submission, token=token, headers=headers)
+
+    def list_requests(self, token: str, query: list[tuple[str, str]] | None = None) -> dict[str, Any]:
+        """List requests in the caller's projection. Only the pairs passed are sent."""
+        path = "/v1/authorizations"
+        if query:
+            path += "?" + urllib.parse.urlencode(query)
+        return self._request("GET", path, None, token=token)
+
+    def view_request(self, token: str, request_id: str) -> dict[str, Any]:
+        """Read one request. The token is sent once and is not in the response."""
+        path = "/v1/authorizations/" + urllib.parse.quote(request_id, safe="")
+        return self._request("GET", path, None, token=token)
 
     def _request(
         self,

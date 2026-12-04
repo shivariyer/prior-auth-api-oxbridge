@@ -10,6 +10,8 @@
         --requester-notes "Low back pain, conservative care completed." \\
         --idempotency-key 8f1c2d3e-4a5b-4678-9c0d-1e2f3a4b5c6d \\
         --token "$MILO_SESSION"
+    python -m milo.cli list --approval-status pending --token "$MILO_SESSION"
+    python -m milo.cli view "$REQUEST_ID" --token "$MILO_SESSION"
 
 The bearer token is an Apollo session. Milo listens on port 8082.
 """
@@ -71,6 +73,16 @@ def _run(args: argparse.Namespace, opener: Opener, out: TextIO) -> None:
             out,
         )
         return
+    if args.command == "list":
+        found = client.list_requests(_session_token(args), _list_query(args))
+        rows = found.get("requests")
+        if not isinstance(rows, list):
+            raise MiloError(0, "unavailable", "Milo returned a response that cannot be read.")
+        _emit(rows, out)
+        return
+    if args.command == "view":
+        _emit(client.view_request(_session_token(args), args.request_id), out)
+        return
     raise UsageError(f"unknown command {args.command}")
 
 
@@ -98,6 +110,18 @@ def _parser() -> argparse.ArgumentParser:
     submit.add_argument("--requester-notes", help="Clinical note from the office. Omit it to send none.")
     submit.add_argument("--idempotency-key", help="Optional. Scoped to this caller.")
     submit.add_argument("--token", help="Defaults to MILO_SESSION.")
+    listed = commands.add_parser("list", help="List authorization requests.")
+    listed.add_argument("--approval-status")
+    listed.add_argument("--patient-id")
+    listed.add_argument("--practice-name")
+    listed.add_argument("--queue", help="unassigned.")
+    listed.add_argument("--assigned-to", help="me.")
+    listed.add_argument("--limit")
+    listed.add_argument("--offset")
+    listed.add_argument("--token", help="Defaults to MILO_SESSION.")
+    view = commands.add_parser("view", help="Read one authorization request.")
+    view.add_argument("request_id")
+    view.add_argument("--token", help="Defaults to MILO_SESSION.")
     return parser
 
 
@@ -119,6 +143,20 @@ def _procedure(code: str, code_system: str, units: str) -> dict[str, Any]:
     return {"code": code, "code_system": code_system, "units": int(units)}
 
 
+def _list_query(args: argparse.Namespace) -> list[tuple[str, str]]:
+    """Query pairs for the flags that were actually passed."""
+    pairs = [
+        ("approval_status", args.approval_status),
+        ("patient_id", args.patient_id),
+        ("practice_name", args.practice_name),
+        ("queue", args.queue),
+        ("assigned_to", args.assigned_to),
+        ("limit", args.limit),
+        ("offset", args.offset),
+    ]
+    return [(name, value) for name, value in pairs if value is not None]
+
+
 def _session_token(args: argparse.Namespace) -> str:
     token = args.token or os.environ.get(_SESSION_ENV)
     if not token:
@@ -126,7 +164,7 @@ def _session_token(args: argparse.Namespace) -> str:
     return token
 
 
-def _emit(body: dict[str, Any], out: TextIO) -> None:
+def _emit(body: Any, out: TextIO) -> None:
     json.dump(body, out, indent=2)
     print(file=out)
 
