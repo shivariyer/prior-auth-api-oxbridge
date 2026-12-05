@@ -154,45 +154,50 @@ class UpdateTest(unittest.TestCase):
         statement = build_update(
             MILO,
             {
-                "table": "request_workflows",
+                "table": "requests",
                 "filters": [
-                    {"column": "request_id", "op": "eq", "value": "9c0d1e2f-3333-4444-8555-666677778888"},
+                    {"column": "id", "op": "eq", "value": "9c0d1e2f-3333-4444-8555-666677778888"},
+                    {"column": "approval_status", "op": "eq", "value": "pending"},
                     {"column": "assigned_to", "op": "is_null"},
+                    {"column": "version", "op": "eq", "value": 1},
                 ],
                 "set": {
-                    "assigned_date": "2026-11-25T18:10:00Z",
+                    "assigned_at": "2026-11-25T18:10:00Z",
                     "assigned_to": "2b3c4d5e-6666-4777-8888-999900001111",
+                    "version": 2,
                 },
                 "require_count": 1,
             },
         )
         self.assertEqual(
             statement.sql,
-            'UPDATE "app"."request_workflows" '
-            'SET "assigned_to" = %s::uuid, "assigned_date" = %s::timestamptz '
-            'WHERE "request_id" = %s::uuid AND "assigned_to" IS NULL',
+            'UPDATE "app"."requests" '
+            'SET "assigned_to" = %s::uuid, "assigned_at" = %s::timestamptz, "version" = %s::integer '
+            'WHERE "id" = %s::uuid AND "approval_status" = %s::text AND "assigned_to" IS NULL AND "version" = %s::integer',
         )
         self.assertEqual(
             statement.params,
             (
                 "2b3c4d5e-6666-4777-8888-999900001111",
                 "2026-11-25T18:10:00Z",
+                2,
                 "9c0d1e2f-3333-4444-8555-666677778888",
+                "pending",
+                1,
             ),
         )
         self.assertEqual(statement.require_count, 1)
 
-    def test_steps_may_be_replaced_and_identity_columns_may_not(self) -> None:
-        statement = build_update(
-            MILO,
-            {
-                "table": "request_workflows",
-                "filters": [{"column": "request_id", "op": "eq", "value": "req"}],
-                "set": {"steps": [{"action": "submitted"}]},
-            },
-        )
-        self.assertIn('"steps" = %s::jsonb', statement.sql)
-        self.assertIsNone(statement.require_count)
+    def test_append_only_and_identity_columns_are_refused(self) -> None:
+        with self.assertRaises(AllowlistError):
+            build_update(
+                MILO,
+                {
+                    "table": "request_workflows",
+                    "filters": [{"column": "request_id", "op": "eq", "value": "req"}],
+                    "set": {"editor_notes": "tampered"},
+                },
+            )
         with self.assertRaises(QueryError):
             build_update(
                 MILO,

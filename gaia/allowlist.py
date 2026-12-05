@@ -31,6 +31,7 @@ class ColumnType(Enum):
     TIMESTAMPTZ = "timestamptz"
     JSONB = "jsonb"
     BOOLEAN = "boolean"
+    INTEGER = "integer"
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,7 @@ _TABLES: dict[str, tuple[Column, ...]] = {
         Column("id", ColumnType.UUID, primary_key=True),
         Column("patient_id", ColumnType.UUID),
         Column("requester_id", ColumnType.UUID),
+        Column("practice_name", ColumnType.TEXT),
         Column("procedures", ColumnType.JSONB),
         Column("diagnosis", ColumnType.TEXT),
         Column("date_of_service", ColumnType.DATE),
@@ -91,19 +93,27 @@ _TABLES: dict[str, tuple[Column, ...]] = {
         Column("coverage_note", ColumnType.TEXT),
         Column("requester_notes", ColumnType.TEXT),
         Column("approval_status", ColumnType.TEXT),
+        Column("assigned_to", ColumnType.UUID),
+        Column("assigned_at", ColumnType.TIMESTAMPTZ),
         Column("last_reviewed_by", ColumnType.UUID),
         Column("last_reviewed_at", ColumnType.TIMESTAMPTZ),
+        Column("version", ColumnType.INTEGER),
         Column("idempotency_key", ColumnType.TEXT),
         Column("created_at", ColumnType.TIMESTAMPTZ),
         Column("updated_at", ColumnType.TIMESTAMPTZ),
     ),
     "request_workflows": (
-        Column("request_id", ColumnType.UUID, primary_key=True),
-        Column("assigned_to", ColumnType.UUID),
-        Column("assigned_date", ColumnType.TIMESTAMPTZ),
-        Column("outcome", ColumnType.TEXT),
-        Column("reviewer_notes", ColumnType.TEXT),
-        Column("steps", ColumnType.JSONB),
+        Column("snapshot_id", ColumnType.UUID, primary_key=True),
+        Column("request_id", ColumnType.UUID),
+        Column("version", ColumnType.INTEGER),
+        Column("action", ColumnType.TEXT),
+        Column("actor_kind", ColumnType.TEXT),
+        Column("changed_by", ColumnType.UUID),
+        Column("changed_by_name", ColumnType.TEXT),
+        Column("changed_by_email", ColumnType.TEXT),
+        Column("changed_at", ColumnType.TIMESTAMPTZ),
+        Column("request_record", ColumnType.JSONB),
+        Column("editor_notes", ColumnType.TEXT),
     ),
 }
 
@@ -150,6 +160,17 @@ def _visible(service: str, table: str, *, write: bool) -> tuple[Column, ...]:
 
 
 _DELETES = frozenset({(APOLLO, "patients"), (APOLLO, "users"), (APOLLO, "patient_health_coverage")})
+_APPEND_ONLY = frozenset({"request_workflows"})
+
+
+def update_table(service: str, table: str) -> None:
+    """Raise unless this service may update rows in the table.
+
+    Append-only tables such as ``request_workflows`` accept inserts only.
+    """
+    _visible(service, table, write=True)
+    if table in _APPEND_ONLY:
+        raise AllowlistError(f"{table} is append-only and cannot be updated")
 
 
 def delete_table(service: str, table: str) -> None:

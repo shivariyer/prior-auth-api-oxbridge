@@ -27,12 +27,14 @@ PATIENT = "6b9f1c2a-1111-4222-8333-444455556666"
 REVIEWER = "2b3c4d5e-6666-4777-8888-999900001111"
 HAWAII = "8d7c6b5a-4444-4555-8666-777788889999"
 
+COVERAGE = "a11ce001-1111-4222-8333-444455556601"
+
 SEED = """
 INSERT INTO app.permissions (user_type, permissions) VALUES
   ('member', ARRAY['view_own_requests']),
-  ('officer', ARRAY['submit_request', 'view_practice_requests', 'view_clinical_note']),
+  ('officer', ARRAY['submit_request', 'edit_request', 'withdraw_request', 'resubmit_request', 'view_practice_requests', 'view_clinical_note']),
   ('reviewer', ARRAY['view_queue', 'pick_up_request', 'decide_request', 'view_assigned', 'view_clinical_note', 'view_denial_reason']),
-  ('admin', ARRAY['reassign_request', 'view_all', 'view_clinical_note', 'view_denial_reason', 'view_audit', 'manage_permissions']);
+  ('admin', ARRAY['edit_request', 'withdraw_request', 'resubmit_request', 'reassign_request', 'view_all', 'view_clinical_note', 'view_denial_reason', 'view_audit', 'manage_permissions']);
 
 INSERT INTO app.users (id, name, email, user_type, practice_name, timezone) VALUES
   ('6b9f1c2a-1111-4222-8333-444455556666', 'Alex Rivera', 'member@example.com', 'member', NULL, NULL),
@@ -42,10 +44,10 @@ INSERT INTO app.users (id, name, email, user_type, practice_name, timezone) VALU
   ('2b3c4d5e-6666-4777-8888-999900001111', 'Nurse Reviewer', 'reviewer-nurse@example.com', 'reviewer', NULL, NULL);
 
 INSERT INTO app.patient_health_coverage (
-  patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end
+  coverage_id, patient_id, health_plan_name, health_plan_id, coverage_start, coverage_end
 ) VALUES
-  ('6b9f1c2a-1111-4222-8333-444455556666', 'Oxbridge PPO', 'OXB-1001', '2020-01-01', '2028-12-31'),
-  ('7c0e2d3b-2222-4333-8444-555566667777', 'Oxbridge PPO', 'OXB-1002', '2020-01-01', '2028-12-31');
+  ('a11ce001-1111-4222-8333-444455556601', '6b9f1c2a-1111-4222-8333-444455556666', 'Oxbridge PPO', 'OXB-1001', '2020-01-01', '2028-12-31'),
+  ('a11ce002-2222-4333-8444-555566667702', '7c0e2d3b-2222-4333-8444-555566667777', 'Oxbridge PPO', 'OXB-1002', '2020-01-01', '2028-12-31');
 
 INSERT INTO app.patients (doctor_id, patient_ids) VALUES
   ('1a2b3c4d-5555-4666-8777-888899990000', ARRAY['6b9f1c2a-1111-4222-8333-444455556666']::uuid[]),
@@ -156,14 +158,14 @@ class TransactionTest(unittest.TestCase):
                 {
                     "op": "insert",
                     "table": "request_workflows",
-                    "rows": [{"request_id": "req", "steps": [{"action": "submitted"}]}],
+                    "rows": [{"request_id": "req", "request_record": {"id": "req"}}],
                 }
             ],
         )
         _sql, params = connection.cursor_obj.statements[1]
         self.assertEqual(params[0], "req")
         self.assertIsInstance(params[1], Jsonb)
-        self.assertEqual(params[1].obj, [{"action": "submitted"}])
+        self.assertEqual(params[1].obj, {"id": "req"})
 
         connection.cursor_obj.outcomes.append(("rows", ([_Column("user_type")], [])))
         execute(
@@ -246,12 +248,15 @@ def _request(request_id: str, idempotency_key: str | None, note: str | None = No
         "id": request_id,
         "patient_id": PATIENT,
         "requester_id": OFFICER,
+        "practice_name": "Maine Orthopedics",
         "procedures": [
             {"line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": None}
         ],
         "diagnosis": "M54.5",
         "date_of_service": "2026-12-01",
+        "coverage_id": COVERAGE,
         "approval_status": "pending",
+        "version": 1,
     }
     if idempotency_key is not None:
         row["idempotency_key"] = idempotency_key
@@ -260,17 +265,68 @@ def _request(request_id: str, idempotency_key: str | None, note: str | None = No
     return row
 
 
-def _steps() -> list[dict[str, object]]:
-    return [
-        {
-            "action": "submitted",
-            "actor_kind": "user",
-            "actor_user_id": OFFICER,
-            "at": "2026-11-25T18:00:00Z",
-            "assigned_to": None,
-            "outcome": None,
-        }
-    ]
+def _record(
+    request_id: str,
+    *,
+    version: int = 1,
+    diagnosis: str = "M54.5",
+    note: str | None = None,
+    assigned_to: str | None = None,
+    assigned_at: str | None = None,
+) -> dict[str, object]:
+    return {
+        "id": request_id,
+        "version": version,
+        "patient_id": PATIENT,
+        "requester_id": OFFICER,
+        "practice_name": "Maine Orthopedics",
+        "diagnosis": diagnosis,
+        "date_of_service": "2026-12-01",
+        "coverage_id": COVERAGE,
+        "coverage_note": None,
+        "requester_notes": note,
+        "approval_status": "pending",
+        "assigned_to": assigned_to,
+        "assigned_at": assigned_at,
+        "last_reviewed_by": None,
+        "last_reviewed_at": None,
+        "procedures": [
+            {"line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": None}
+        ],
+    }
+
+
+def _snapshot(
+    request_id: str,
+    *,
+    version: int = 1,
+    action: str = "submitted",
+    changed_by: str = OFFICER,
+    changed_by_name: str = "Maine Orthopedics",
+    changed_by_email: str = "office-maine@example.com",
+    changed_at: str = "2026-11-25T18:00:00Z",
+    note: str | None = None,
+    assigned_to: str | None = None,
+    assigned_at: str | None = None,
+) -> dict[str, object]:
+    return {
+        "request_id": request_id,
+        "version": version,
+        "action": action,
+        "actor_kind": "user",
+        "changed_by": changed_by,
+        "changed_by_name": changed_by_name,
+        "changed_by_email": changed_by_email,
+        "changed_at": changed_at,
+        "editor_notes": None,
+        "request_record": _record(
+            request_id,
+            version=version,
+            note=note,
+            assigned_to=assigned_to,
+            assigned_at=assigned_at,
+        ),
+    }
 
 
 class PostgresTest(unittest.TestCase):
@@ -334,7 +390,7 @@ class PostgresTest(unittest.TestCase):
             MILO_CALLER,
             [
                 {"op": "insert", "table": "requests", "rows": [_request(request_id, "8f1c2d3e-4a5b-4678-9c0d-1e2f3a4b5c6d")]},
-                {"op": "insert", "table": "request_workflows", "rows": [{"request_id": request_id, "steps": _steps()}]},
+                {"op": "insert", "table": "request_workflows", "rows": [_snapshot(request_id)]},
             ],
         )
         request = results[0]["rows"][0]
@@ -343,44 +399,54 @@ class PostgresTest(unittest.TestCase):
         self.assertEqual(request["date_of_service"], "2026-12-01")
         self.assertIsNone(request["requester_notes"])
         self.assertIsNone(request["last_reviewed_by"])
+        self.assertIsNone(request["assigned_to"])
+        self.assertEqual(request["version"], 1)
         self.assertRegex(request["created_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$")
         self.assertEqual(request["procedures"][0]["code"], "99213")
         self.assertIsNone(request["procedures"][0]["denial_reason"])
-        self.assertIsNone(workflow["assigned_to"])
-        self.assertEqual(workflow["steps"][0]["action"], "submitted")
+        self.assertEqual(workflow["action"], "submitted")
         self.assertEqual(self._scalar("SELECT count(*) FROM app.requests WHERE id = %s", (request_id,)), 1)
 
-        picked_up = _steps() + [
-            {
-                "action": "picked_up",
-                "actor_kind": "user",
-                "actor_user_id": REVIEWER,
-                "at": "2026-11-25T18:10:00Z",
-                "assigned_to": REVIEWER,
-                "outcome": None,
-            }
-        ]
         picked = execute(
             self.connection,
             MILO_CALLER,
             [
                 {
                     "op": "update",
-                    "table": "request_workflows",
+                    "table": "requests",
                     "filters": [
-                        {"column": "request_id", "op": "eq", "value": request_id},
+                        {"column": "id", "op": "eq", "value": request_id},
+                        {"column": "approval_status", "op": "eq", "value": "pending"},
                         {"column": "assigned_to", "op": "is_null"},
+                        {"column": "version", "op": "eq", "value": 1},
                     ],
                     "set": {
                         "assigned_to": REVIEWER,
-                        "assigned_date": "2026-11-25T18:10:00Z",
-                        "steps": picked_up,
+                        "assigned_at": "2026-11-25T18:10:00Z",
+                        "version": 2,
                     },
                     "require_count": 1,
-                }
+                },
+                {
+                    "op": "insert",
+                    "table": "request_workflows",
+                    "rows": [
+                        _snapshot(
+                            request_id,
+                            version=2,
+                            action="picked_up",
+                            changed_by=REVIEWER,
+                            changed_by_name="Nurse Reviewer",
+                            changed_by_email="reviewer-nurse@example.com",
+                            changed_at="2026-11-25T18:10:00Z",
+                            assigned_to=REVIEWER,
+                            assigned_at="2026-11-25T18:10:00Z",
+                        )
+                    ],
+                },
             ],
         )
-        self.assertEqual(picked, [{"count": 1}])
+        self.assertEqual(picked[0], {"count": 1})
 
         with self.assertRaises(RowCountMismatch):
             execute(
@@ -389,18 +455,22 @@ class PostgresTest(unittest.TestCase):
                 [
                     {
                         "op": "update",
-                        "table": "request_workflows",
+                        "table": "requests",
                         "filters": [
-                            {"column": "request_id", "op": "eq", "value": request_id},
+                            {"column": "id", "op": "eq", "value": request_id},
                             {"column": "assigned_to", "op": "is_null"},
                         ],
-                        "set": {"assigned_to": REVIEWER, "assigned_date": "2026-11-25T18:20:00Z"},
+                        "set": {
+                            "assigned_to": REVIEWER,
+                            "assigned_at": "2026-11-25T18:20:00Z",
+                            "version": 3,
+                        },
                         "require_count": 1,
                     }
                 ],
             )
         self.assertEqual(
-            self._scalar("SELECT assigned_to::text FROM app.request_workflows WHERE request_id = %s", (request_id,)),
+            self._scalar("SELECT assigned_to::text FROM app.requests WHERE id = %s", (request_id,)),
             REVIEWER,
         )
 
@@ -429,10 +499,10 @@ class PostgresTest(unittest.TestCase):
             MILO_CALLER,
             [
                 {"op": "insert", "table": "requests", "rows": [_request(request_id, "idem-11")]},
-                {"op": "insert", "table": "request_workflows", "rows": [{"request_id": request_id, "steps": _steps()}]},
+                {"op": "insert", "table": "request_workflows", "rows": [_snapshot(request_id)]},
             ],
         )
-        with self.assertRaises(DatabaseRefusal) as shortened:
+        with self.assertRaises(AllowlistError):
             execute(
                 self.connection,
                 MILO_CALLER,
@@ -441,20 +511,17 @@ class PostgresTest(unittest.TestCase):
                         "op": "update",
                         "table": "request_workflows",
                         "filters": [{"column": "request_id", "op": "eq", "value": request_id}],
-                        "set": {"steps": [], "reviewer_notes": "SECRET-NOTE"},
+                        "set": {"editor_notes": "SECRET-NOTE"},
                         "require_count": 1,
                     }
                 ],
             )
-        self.assertEqual(shortened.exception.sqlstate, "23514")
-        self.assertEqual(shortened.exception.constraint, "request_workflows_steps_append_only")
-        self.assertNotIn("SECRET-NOTE", str(shortened.exception))
         self.assertEqual(
-            self._scalar("SELECT reviewer_notes FROM app.request_workflows WHERE request_id = %s", (request_id,)),
+            self._scalar("SELECT editor_notes FROM app.request_workflows WHERE request_id = %s", (request_id,)),
             None,
         )
         self.assertEqual(
-            self._scalar("SELECT jsonb_array_length(steps) FROM app.request_workflows WHERE request_id = %s", (request_id,)),
+            self._scalar("SELECT count(*) FROM app.request_workflows WHERE request_id = %s", (request_id,)),
             1,
         )
 

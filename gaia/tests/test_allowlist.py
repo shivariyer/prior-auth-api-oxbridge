@@ -12,6 +12,7 @@ from gaia.allowlist import (
     primary_key,
     read_columns,
     tables,
+    update_table,
     write_columns,
 )
 
@@ -83,12 +84,16 @@ class AllowlistTest(unittest.TestCase):
 
     def test_milo_writes_requests_and_workflows(self) -> None:
         self.assertIn("procedures", names(MILO, "requests", write=True))
-        self.assertIn("steps", names(MILO, "request_workflows", write=True))
+        self.assertIn("version", names(MILO, "requests", write=True))
+        self.assertIn("request_record", names(MILO, "request_workflows", write=True))
         self.assertEqual(names(MILO, "requests"), names(MILO, "requests", write=True))
         self.assertEqual(
             names(MILO, "request_workflows"),
             names(MILO, "request_workflows", write=True),
         )
+        update_table(MILO, "requests")
+        with self.assertRaises(AllowlistError):
+            update_table(MILO, "request_workflows")
 
     def test_milo_cannot_read_the_permissions_table(self) -> None:
         with self.assertRaises(AllowlistError):
@@ -112,11 +117,13 @@ class AllowlistTest(unittest.TestCase):
         patient_ids = columns(MILO, "patients", ["patient_ids"])[0]
         self.assertEqual(patient_ids.type, ColumnType.UUID_ARRAY)
 
+        version = columns(MILO, "requests", ["version"])[0]
+        self.assertEqual(version.type, ColumnType.INTEGER)
         self.assertEqual(primary_key(APOLLO, "users"), ("id",))
         self.assertEqual(primary_key(APOLLO, "permissions"), ("user_type",))
         self.assertEqual(primary_key(MILO, "patients"), ("doctor_id",))
         self.assertEqual(primary_key(MILO, "requests"), ("id",))
-        self.assertEqual(primary_key(MILO, "request_workflows"), ("request_id",))
+        self.assertEqual(primary_key(MILO, "request_workflows"), ("snapshot_id",))
 
     def test_requested_order_is_preserved_and_unknown_names_are_refused(self) -> None:
         resolved = columns(MILO, "requests", ["approval_status", "id"])

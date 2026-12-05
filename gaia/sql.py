@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from gaia.allowlist import Column, ColumnType, columns, delete_table, read_columns, write_columns
+from gaia.allowlist import Column, ColumnType, columns, delete_table, read_columns, update_table, write_columns
 
 _SCHEMA = "app"
 _LIMIT_MAX = 500
@@ -37,6 +37,7 @@ _CAST = {
     ColumnType.TIMESTAMPTZ: "timestamptz",
     ColumnType.JSONB: "jsonb",
     ColumnType.BOOLEAN: "boolean",
+    ColumnType.INTEGER: "integer",
 }
 
 
@@ -97,13 +98,13 @@ def build_insert(service: str, body: Mapping[str, object]) -> Statement:
 
 
 def build_update(service: str, body: Mapping[str, object]) -> Statement:
-    """Update rows chosen by filters. A primary key or created_at in ``set`` is refused.
+    """Update rows chosen by filters. A primary key, created_at, or append-only table is refused.
 
-    ``steps`` may be set. The database rejects a new array that does not start
-    with the stored steps. ``require_count`` is not applied here.
+    ``require_count`` is not applied here.
     """
     _expect_keys(body, {"table", "filters", "set", "require_count"})
     table = _table_name(body)
+    update_table(service, table)
     if "filters" not in body or not body["filters"]:
         raise QueryError("filters are required")
     where, where_params = _filters(service, table, body["filters"])

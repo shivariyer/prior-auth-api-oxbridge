@@ -29,8 +29,9 @@ from gaia.tests.test_tx import (
     SEED,
     _psql,
     _published_port,
+    _record,
     _request,
-    _steps,
+    _snapshot,
     _wait_until_ready,
 )
 
@@ -142,7 +143,7 @@ class HttpPostgresTest(unittest.TestCase):
         self.assertEqual(found, 200)
         self.assertEqual(rows, {"rows": []})
 
-    def test_a_shortened_steps_array_returns_409(self) -> None:
+    def test_updating_append_only_workflow_returns_400(self) -> None:
         submitted, _body = self._submit(_OTHER, "idem-11")
         self.assertEqual(submitted, 200)
 
@@ -151,56 +152,43 @@ class HttpPostgresTest(unittest.TestCase):
             {
                 "table": "request_workflows",
                 "filters": [{"column": "request_id", "op": "eq", "value": _OTHER}],
-                "set": {"steps": [], "reviewer_notes": "SECRET-NOTE"},
+                "set": {"editor_notes": "SECRET-NOTE"},
                 "require_count": 1,
             },
             service="milo",
         )
-        self.assertEqual(status, 409)
-        self.assertEqual(body["error"]["code"], "constraint_violation")
-        self.assertEqual(body["error"]["constraint"], "request_workflows_steps_append_only")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "gaia_rejected")
         self.assertNotIn("SECRET-NOTE", json.dumps(body))
 
         _status, stored = self._post(
             "/v1/rows/select",
             {
                 "table": "request_workflows",
-                "columns": ["steps", "reviewer_notes"],
+                "columns": ["action", "editor_notes"],
                 "filters": [{"column": "request_id", "op": "eq", "value": _OTHER}],
                 "limit": 1,
             },
             service="milo",
         )
-        self.assertEqual(stored["rows"][0]["reviewer_notes"], None)
-        self.assertEqual(len(stored["rows"][0]["steps"]), 1)
-        self.assertEqual(stored["rows"][0]["steps"][0]["action"], "submitted")
+        self.assertEqual(stored["rows"], [{"action": "submitted", "editor_notes": None}])
 
     def test_a_pickup_with_require_count_updates_one_row_or_none(self) -> None:
         submitted, _body = self._submit(_REQUEST, "8f1c2d3e-4a5b-4678-9c0d-1e2f3a4b5c6d")
         self.assertEqual(submitted, 200)
-        picked_up = _steps() + [
-            {
-                "action": "picked_up",
-                "actor_kind": "user",
-                "actor_user_id": REVIEWER,
-                "at": "2026-11-25T18:10:00Z",
-                "assigned_to": REVIEWER,
-                "outcome": None,
-            }
-        ]
-        status, body = self._post("/v1/rows/update", _pickup(picked_up), service="milo")
+        status, body = self._post("/v1/transactions", _pickup(), service="milo")
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"count": 1})
+        self.assertEqual(body["results"][0], {"count": 1})
 
         lost, lost_body = self._post(
             "/v1/rows/update",
             {
-                "table": "request_workflows",
+                "table": "requests",
                 "filters": [
-                    {"column": "request_id", "op": "eq", "value": _REQUEST},
+                    {"column": "id", "op": "eq", "value": _REQUEST},
                     {"column": "assigned_to", "op": "is_null"},
                 ],
-                "set": {"assigned_to": REVIEWER, "assigned_date": "2026-11-25T18:20:00Z"},
+                "set": {"assigned_to": REVIEWER, "assigned_at": "2026-11-25T18:20:00Z", "version": 3},
                 "require_count": 1,
             },
             service="milo",
@@ -212,9 +200,9 @@ class HttpPostgresTest(unittest.TestCase):
         _status, stored = self._post(
             "/v1/rows/select",
             {
-                "table": "request_workflows",
+                "table": "requests",
                 "columns": ["assigned_to"],
-                "filters": [{"column": "request_id", "op": "eq", "value": _REQUEST}],
+                "filters": [{"column": "id", "op": "eq", "value": _REQUEST}],
                 "limit": 1,
             },
             service="milo",
@@ -346,22 +334,39 @@ class HttpPostgresTest(unittest.TestCase):
         self.assertEqual(request["procedures"][0]["code"], "99213")
         self.assertIsNone(request["procedures"][0]["denial_reason"])
         self.assertIsNone(request["last_reviewed_by"])
+        self.assertIsNone(request["assigned_to"])
         self.assertRegex(request["created_at"], _WHEN)
-        self.assertIsNone(workflow["assigned_to"])
-        self.assertEqual(workflow["steps"][0]["action"], "submitted")
+        self.assertEqual(workflow["action"], "submitted")
 
-        updated, count = self._post(
-            "/v1/rows/update",
+        edited_snap = _snapshot(_NOTES, version=2, action="edited", changed_at="2026-11-25T18:05:00Z")
+        edited_snap["request_record"] = _record(
+            _NOTES,
+            version=2,
+            diagnosis="M51.16",
+            note="Imaging requested after conservative care.",
+        )
+        updated, tx_body = self._post(
+            "/v1/transactions",
             {
-                "table": "requests",
-                "filters": [{"column": "id", "op": "eq", "value": _NOTES}],
-                "set": {"diagnosis": "M51.16", "requester_notes": "Imaging requested after conservative care."},
-                "require_count": 1,
+                "operations": [
+                    {
+                        "op": "update",
+                        "table": "requests",
+                        "filters": [{"column": "id", "op": "eq", "value": _NOTES}],
+                        "set": {
+                            "diagnosis": "M51.16",
+                            "requester_notes": "Imaging requested after conservative care.",
+                            "version": 2,
+                        },
+                        "require_count": 1,
+                    },
+                    {"op": "insert", "table": "request_workflows", "rows": [edited_snap]},
+                ]
             },
             service="milo",
         )
         self.assertEqual(updated, 200)
-        self.assertEqual(count, {"count": 1})
+        self.assertEqual(tx_body["results"][0], {"count": 1})
 
         _status, stored = self._post(
             "/v1/rows/select",
@@ -535,7 +540,7 @@ class HttpPostgresTest(unittest.TestCase):
             {
                 "operations": [
                     {"op": "insert", "table": "requests", "rows": [_request(request_id, idempotency_key, note)]},
-                    {"op": "insert", "table": "request_workflows", "rows": [{"request_id": request_id, "steps": _steps()}]},
+                    {"op": "insert", "table": "request_workflows", "rows": [_snapshot(request_id, note=note)]},
                 ]
             },
             service="milo",
@@ -560,19 +565,43 @@ class HttpPostgresTest(unittest.TestCase):
             return error.code, json.load(error)
 
 
-def _pickup(steps: list[dict[str, object]]) -> dict[str, object]:
+def _pickup() -> dict[str, object]:
     return {
-        "table": "request_workflows",
-        "filters": [
-            {"column": "request_id", "op": "eq", "value": _REQUEST},
-            {"column": "assigned_to", "op": "is_null"},
-        ],
-        "set": {
-            "assigned_to": REVIEWER,
-            "assigned_date": "2026-11-25T18:10:00Z",
-            "steps": steps,
-        },
-        "require_count": 1,
+        "operations": [
+            {
+                "op": "update",
+                "table": "requests",
+                "filters": [
+                    {"column": "id", "op": "eq", "value": _REQUEST},
+                    {"column": "approval_status", "op": "eq", "value": "pending"},
+                    {"column": "assigned_to", "op": "is_null"},
+                    {"column": "version", "op": "eq", "value": 1},
+                ],
+                "set": {
+                    "assigned_to": REVIEWER,
+                    "assigned_at": "2026-11-25T18:10:00Z",
+                    "version": 2,
+                },
+                "require_count": 1,
+            },
+            {
+                "op": "insert",
+                "table": "request_workflows",
+                "rows": [
+                    _snapshot(
+                        _REQUEST,
+                        version=2,
+                        action="picked_up",
+                        changed_by=REVIEWER,
+                        changed_by_name="Nurse Reviewer",
+                        changed_by_email="reviewer-nurse@example.com",
+                        changed_at="2026-11-25T18:10:00Z",
+                        assigned_to=REVIEWER,
+                        assigned_at="2026-11-25T18:10:00Z",
+                    )
+                ],
+            },
+        ]
     }
 
 
