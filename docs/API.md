@@ -26,14 +26,14 @@ Errors share one body. `issues` lists every problem, not the first one.
 | 401 | Missing, unknown, or revoked session |
 | 403 | The session is valid and the permission forbids the action |
 | 404 | The id is unknown, or the caller is not allowed to know it exists |
-| 409 | Conflict: already assigned, already decided, or an idempotency key reused with a different body |
+| 409 | Conflict: already assigned, already decided, version conflict, coverage or account in use, or an idempotency key reused with a different body |
 | 422 | The body is well-formed and the domain refused it |
 
 Column definitions are in [SCHEMA.md](SCHEMA.md).
 
 ## Milo
 
-Prior authorization. Base URL `http://milo.localhost`. Every call requires a bearer token. Milo resolves that token with Apollo. The caller's user type, name, practice name, timezone, and patient list come from the session. A member's patient id is that account's user id. A client-supplied user id is ignored.
+Prior authorization. Base URL `http://milo.localhost`. Every call requires a bearer token. Milo resolves that token with Apollo. The caller's user type, name, email, practice name, timezone, and patient list come from the session. A member's patient id is that account's user id. A client-supplied user id is ignored. Every Milo response carries an `X-Request-Id` header for support troubleshooting; logs record that id, the caller's user id when resolved, the HTTP status, and error or issue codes, and never record patient names, clinical notes, editor notes, actor emails, or denial reasons.
 
 - [SubmitRequest](#submitrequest)
 - [ViewRequest](#viewrequest)
@@ -47,37 +47,42 @@ Permission: `submit_request`.
 
 Arguments:
 
-- `Idempotency-Key` (header, optional) — scoped to the caller. Stored only when a request is created. A failed call is not remembered: repeating it runs the rules again. After a 201, the same key and the same body return that request. The same key with a different body returns 409 `idempotency_conflict`.
+- `Idempotency-Key` (header, optional) — scoped to the caller. Stored only when a request is created. A failed call is not remembered: repeating it runs the rules again. After a 201, the same key and the same body return that request, compared against the initial `version = 1` (`submitted`) snapshot so later edits or withdrawals do not break retries. The same key with a different body returns 409 `idempotency_conflict`.
 - `patient_id` (`uuid`, required) — the member this request is for. This is that member's account id.
 - `diagnosis` (`text`, required) — an ICD-10 code, for example `M54.5`.
 - `date_of_service` (`date`, required) — the planned date of the procedures.
+- `health_plan_id` (`text`, optional) — an active plan id belonging to `patient_id` that covers `date_of_service` (resolved internally to `coverage_id`). When omitted, Milo chooses the primary plan if it covers `date_of_service`, otherwise the sole non-primary plan that covers it.
 - `requester_notes` (`text`, optional) — clinical note from the office. At most 10,000 characters.
 - `procedures` (array, required) — 1 to 20 procedures. Each object has:
   - `code` (`text`, required) — CPT is five digits. HCPCS is one letter A–V plus four digits.
   - `code_system` (`text`, required) — `cpt` or `hcpcs`.
   - `units` (`int`, required) — a whole number from 1 through 30.
 
-On success the request is `pending`, every procedure decision is `pending`, and nobody is assigned. A filing failure writes nothing.
+On success the request is `pending` at `version` `1`, every procedure decision is `pending`, nobody is assigned, `practice_name` is pinned from the submitting officer, and a `submitted` snapshot row is written to `request_workflows` in the same transaction. A filing failure writes nothing.
 
 Returns:
 
-- **201** — the officer projection. A retry with the same idempotency key and the same body returns this same body.
+- **201** — the officer projection. A retry with the same idempotency key and the same body returns this projection for the stored request.
   - `id` (`uuid`)
+  - `version` (`int`) — `1` on creation.
   - `date_of_service` (`date`)
   - `diagnosis` (`text`)
   - `approval_status` (`text`) — `pending`
   - `procedures` (array) — `line_number`, `code`, `code_system`, `units`, `decision` (`pending`)
   - `patient_id` (`uuid`) — the member's account id.
-  - `health_plan_id` (`text`, nullable) — the plan id read from the coverage row stored on the request. That row is the primary plan when it contains the date of service, otherwise the one non-primary plan that contains the date. Null when no plan contains the date, when more than one non-primary plan does, or when the stored coverage row was later removed.
-  - `coverage_note` (`text`, nullable) — stored on the request. Set when a non-primary plan was used, or when more than one non-primary plan contains the date and the office must choose. Null when the primary plan was stored, or when no plan contains the date.
+  - `health_plan_id` (`text`, nullable) — the plan id read from the stored coverage row. Non-null on creation; null on later reads only if that coverage row was removed after the request became decided, expired, or withdrawn.
+  - `coverage_note` (`text`, nullable) — stored on the request. Set when a non-primary plan was automatically selected. Null when the primary plan was stored or a plan was explicitly chosen via `health_plan_id`.
   - `patient_name` (`text`) — the member's account name.
-  - `practice_name` (`text`) — the requester's practice name.
+  - `practice_name` (`text`) — the practice name pinned on the request.
   - `requester_notes` (`text`, nullable)
   - `created_at` (`timestamptz`)
 - **422** `submission_invalid` — `error.code`, `error.message`, and `error.issues`. Each issue has `field`, `code`, and `message`. Every applicable code is included:
   - `patient_not_linked` — the patient is not on this office's list.
   - `date_of_service_in_the_past` — the date is before today in the officer's timezone.
   - `date_of_service_too_far` — the date is more than 365 days after today in that timezone.
+  - `no_active_coverage` — the patient has no active coverage plan covering `date_of_service`.
+  - `coverage_ambiguous` — more than one non-primary plan covers `date_of_service` and `health_plan_id` was omitted.
+  - `coverage_invalid` — the provided `health_plan_id` does not belong to this patient or does not cover `date_of_service`.
   - `diagnosis_invalid` — the value is not an ICD-10 shape, for example `M54.5`.
   - `procedures_required` — the list is empty or missing.
   - `too_many_procedures` — more than 20 lines.
@@ -116,9 +121,11 @@ Example return:
 ```http
 HTTP/1.1 201 Created
 Content-Type: application/json
+X-Request-Id: 11112222-3333-4444-8555-666677778888
 
 {
   "id": "9c0d1e2f-3333-4444-8555-666677778888",
+  "version": 1,
   "date_of_service": "2026-12-01",
   "diagnosis": "M54.5",
   "approval_status": "pending",
@@ -145,9 +152,9 @@ Content-Type: application/json
 Arguments:
 
 - `id` (path, optional) — when present, return that one request. When absent, return a list.
-- `approval_status` (query, optional) — `pending`, `approved`, `denied`, `partial`, or `expired`.
+- `approval_status` (query, optional) — `pending`, `approved`, `denied`, `partial`, `expired`, or `withdrawn`.
 - `patient_id` (query, optional) — a member may only pass their own account id.
-- `practice_name` (query, optional) — an officer may only pass their own. The filter matches the requester's practice name.
+- `practice_name` (query, optional) — an officer may only pass their own. Matches `requests.practice_name`.
 - `queue` (query, optional) — `unassigned`.
 - `assigned_to` (query, optional) — `me`. Reviewer only.
 - `limit` (query, optional) — default 50, maximum 200.
@@ -158,17 +165,17 @@ A filter that would show more than the caller's scope is ignored. Order is `crea
 Who is in the result:
 
 - `view_own_requests` — requests whose patient id is the caller's account id.
-- `view_practice_requests` — requests whose requester's practice name is the caller's.
+- `view_practice_requests` — requests whose pinned `practice_name` is the caller's.
 - `view_queue` and `view_assigned` — pending unassigned requests whose patient is not on this reviewer's list, requests assigned to this reviewer, and requests this reviewer decided.
 - `view_all` — every request. 404 only when the id does not exist.
 
 Returns:
 
-- **200** — one request when `id` is set. `{ "requests": [ ... ] }` when it is not. The list omits `events`. While a request is `pending` or `expired`, every procedure `decision` is `pending` and `denial_reason` is absent.
-  - **Member** — `id` (`uuid`), `date_of_service` (`date`), `diagnosis` (`text`), `approval_status` (`text`), `procedures` (array of `line_number`, `code`, `code_system`, `units`, `decision`).
-  - **Officer** — the member fields, plus `patient_id` (`uuid`, the member's account id), `health_plan_id` (`text`, nullable; chosen the same way as [SubmitRequest](#submitrequest)), `coverage_note` (`text`, nullable), `patient_name` (`text`, that member's account name), `practice_name` (`text`, the requester's practice name), `requester_notes` (`text`, nullable), `created_at` (`timestamptz`).
-  - **Reviewer** — the officer fields, plus `assigned_to` (`uuid`, nullable), `assigned_date` (`timestamptz`, nullable), `last_reviewed_by` (`uuid`, nullable), `last_reviewed_at` (`timestamptz`, nullable), and `denial_reason` (`text`, nullable) on each procedure.
-  - **Caller with `view_audit`** — the reviewer fields, and on a single request only, `events` (array), oldest first. Each event has `action` (`text`: `submitted`, `picked_up`, `reassigned`, `decided`, or `expired`), `actor_kind` (`text`: `user` or `system`), `actor_user_id` (`uuid`, nullable; null on the system `expired` step), `at` (`timestamptz`), `assigned_to` (`uuid`, nullable), `outcome` (`text`, nullable; set on `decided`), and on `decided` a `procedures` array of `line_number`, `decision`, and `denial_reason` when the caller also holds `view_denial_reason`. A caller without `view_audit` gets the same request with `events` absent. That is not a 403.
+- **200** — one request when `id` is set. `{ "requests": [ ... ] }` when it is not. The list omits `events`. While a request is `pending`, `expired`, or `withdrawn`, every procedure `decision` is `pending` and `denial_reason` is absent.
+  - **Member** — `id` (`uuid`), `version` (`int`), `date_of_service` (`date`), `diagnosis` (`text`), `approval_status` (`text`), `procedures` (array of `line_number`, `code`, `code_system`, `units`, `decision`). Members never receive `requester_notes`, `editor_notes`, `denial_reason`, reviewer ids, or `events`.
+  - **Officer** — the member fields, plus `patient_id` (`uuid`), `health_plan_id` (`text`, nullable), `coverage_note` (`text`, nullable), `patient_name` (`text`; `"deleted account"` if the member was deleted after expiry or withdrawal), `practice_name` (`text`), `requester_notes` (`text`, nullable), `created_at` (`timestamptz`).
+  - **Reviewer** — the officer fields, plus `assigned_to` (`uuid`, nullable), `assigned_at` (`timestamptz`, nullable), `last_reviewed_by` (`uuid`, nullable), `last_reviewed_at` (`timestamptz`, nullable), and `denial_reason` (`text`, nullable) on each procedure.
+  - **Caller with `view_audit`** — the reviewer fields, and on a single request only, `events` (array), ordered by `version` ascending. Each event comes from `request_workflows` and has `snapshot_id` (`uuid`), `version` (`int`), `action` (`submitted`, `edited`, `picked_up`, `reassigned`, `decided`, `withdrawn`, `resubmitted`, or `expired`), `actor_kind` (`user` or `system`), `actor_user_id` (`uuid`, nullable; null on `expired`), `actor_name` (`text`, nullable; snapshotted display name), `actor_email` (`text`, nullable; snapshotted email), `at` (`timestamptz`), `editor_notes` (`text`, nullable), and `request_record` (`object`, redacted to the caller's permissions: `requester_notes` is omitted without `view_clinical_note`, and `denial_reason` is omitted without `view_denial_reason`). A caller without `view_audit` gets the same request with `events` absent. That is not a 403.
 - **401** — `error.code` `session_invalid`, `error.message`.
 - **403** — `error.code`, `error.message`. The caller has none of the view permissions.
 - **404** — `error.code`, `error.message`. The id is unknown, or the caller is not allowed to know it exists.
@@ -186,9 +193,11 @@ Example return:
 ```http
 HTTP/1.1 200 OK
 Content-Type: application/json
+X-Request-Id: 22223333-4444-4555-8666-777788889999
 
 {
   "id": "9c0d1e2f-3333-4444-8555-666677778888",
+  "version": 3,
   "date_of_service": "2026-12-01",
   "diagnosis": "M54.5",
   "approval_status": "partial",
@@ -204,37 +213,105 @@ Content-Type: application/json
   "requester_notes": "Low back pain, conservative care completed.",
   "created_at": "2026-11-25T18:00:00Z",
   "assigned_to": "2b3c4d5e-6666-4777-8888-999900001111",
-  "assigned_date": "2026-11-25T18:10:00Z",
+  "assigned_at": "2026-11-25T18:10:00Z",
   "last_reviewed_by": "2b3c4d5e-6666-4777-8888-999900001111",
   "last_reviewed_at": "2026-11-25T18:20:00Z",
   "events": [
     {
+      "snapshot_id": "aaaa1111-1111-4222-8333-444455550001",
+      "version": 1,
       "action": "submitted",
       "actor_kind": "user",
       "actor_user_id": "1a2b3c4d-5555-4666-8777-888899990000",
+      "actor_name": "Maine Orthopedics",
+      "actor_email": "office-maine@example.com",
       "at": "2026-11-25T18:00:00Z",
-      "assigned_to": null,
-      "outcome": null
+      "editor_notes": null,
+      "request_record": {
+        "id": "9c0d1e2f-3333-4444-8555-666677778888",
+        "version": 1,
+        "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
+        "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
+        "practice_name": "Maine Orthopedics",
+        "diagnosis": "M54.5",
+        "date_of_service": "2026-12-01",
+        "coverage_id": "a11ce001-1111-4222-8333-444455556601",
+        "coverage_note": null,
+        "requester_notes": "Low back pain, conservative care completed.",
+        "approval_status": "pending",
+        "assigned_to": null,
+        "assigned_at": null,
+        "last_reviewed_by": null,
+        "last_reviewed_at": null,
+        "procedures": [
+          { "line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null },
+          { "line_number": 2, "code": "72148", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null }
+        ]
+      }
     },
     {
+      "snapshot_id": "aaaa1111-1111-4222-8333-444455550002",
+      "version": 2,
       "action": "picked_up",
       "actor_kind": "user",
       "actor_user_id": "2b3c4d5e-6666-4777-8888-999900001111",
+      "actor_name": "Nurse Reviewer",
+      "actor_email": "reviewer-nurse@example.com",
       "at": "2026-11-25T18:10:00Z",
-      "assigned_to": "2b3c4d5e-6666-4777-8888-999900001111",
-      "outcome": null
+      "editor_notes": null,
+      "request_record": {
+        "id": "9c0d1e2f-3333-4444-8555-666677778888",
+        "version": 2,
+        "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
+        "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
+        "practice_name": "Maine Orthopedics",
+        "diagnosis": "M54.5",
+        "date_of_service": "2026-12-01",
+        "coverage_id": "a11ce001-1111-4222-8333-444455556601",
+        "coverage_note": null,
+        "requester_notes": "Low back pain, conservative care completed.",
+        "approval_status": "pending",
+        "assigned_to": "2b3c4d5e-6666-4777-8888-999900001111",
+        "assigned_at": "2026-11-25T18:10:00Z",
+        "last_reviewed_by": null,
+        "last_reviewed_at": null,
+        "procedures": [
+          { "line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null },
+          { "line_number": 2, "code": "72148", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null }
+        ]
+      }
     },
     {
+      "snapshot_id": "aaaa1111-1111-4222-8333-444455550003",
+      "version": 3,
       "action": "decided",
       "actor_kind": "user",
       "actor_user_id": "2b3c4d5e-6666-4777-8888-999900001111",
+      "actor_name": "Nurse Reviewer",
+      "actor_email": "reviewer-nurse@example.com",
       "at": "2026-11-25T18:20:00Z",
-      "assigned_to": "2b3c4d5e-6666-4777-8888-999900001111",
-      "outcome": "partial",
-      "procedures": [
-        { "line_number": 1, "decision": "approved" },
-        { "line_number": 2, "decision": "denied", "denial_reason": "Imaging is not indicated for this diagnosis." }
-      ]
+      "editor_notes": null,
+      "request_record": {
+        "id": "9c0d1e2f-3333-4444-8555-666677778888",
+        "version": 3,
+        "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
+        "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
+        "practice_name": "Maine Orthopedics",
+        "diagnosis": "M54.5",
+        "date_of_service": "2026-12-01",
+        "coverage_id": "a11ce001-1111-4222-8333-444455556601",
+        "coverage_note": null,
+        "requester_notes": "Low back pain, conservative care completed.",
+        "approval_status": "partial",
+        "assigned_to": "2b3c4d5e-6666-4777-8888-999900001111",
+        "assigned_at": "2026-11-25T18:10:00Z",
+        "last_reviewed_by": "2b3c4d5e-6666-4777-8888-999900001111",
+        "last_reviewed_at": "2026-11-25T18:20:00Z",
+        "procedures": [
+          { "line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "approved", "denial_reason": null },
+          { "line_number": 2, "code": "72148", "code_system": "cpt", "units": 1, "decision": "denied", "denial_reason": "Imaging is not indicated for this diagnosis." }
+        ]
+      }
     }
   ]
 }
@@ -247,12 +324,47 @@ Content-Type: application/json
 Arguments:
 
 - `id` (path, required) — the request to update.
-- `action` (`text`, required) — `pick_up`, `reassign`, or `decide`. A body with a `status` field and no `action` is 400 `invalid_action`. There is no action that sets `expired`. Milo does that itself when the date of service passes.
+- `action` (`text`, required) — `edit`, `withdraw`, `resubmit`, `pick_up`, `reassign`, or `decide`. A body with a `status` field and no `action` is 400 `invalid_action`. There is no action that sets `expired`. Milo does that itself when the date of service passes.
+- `version` (`int`, required for `edit`, `withdraw`, `resubmit`, `reassign`, and `decide`; optional for `pick_up`) — optimistic locking token matching the request's current `version`.
+- `editor_notes` (`text`, optional for `edit`, `withdraw`, `resubmit`, and `reassign`) — non-blank, at most 2,000 characters. Recorded on the snapshot row. Hidden from members.
+- `diagnosis`, `date_of_service`, `health_plan_id`, `requester_notes`, `procedures` (optional for `edit` and `resubmit`) — fields to update. Omitted fields keep their stored value; `null` clears `requester_notes`; sending `procedures` replaces the full list (re-numbered `1..n` with every line `pending`).
 - `assigned_to` (`uuid`, required for `reassign`) — the reviewer who should hold the request.
 - `procedures` (array, required for `decide`) — every procedure on the request, exactly once. Each object has:
   - `line_number` (`int`, required)
   - `decision` (`text`, required) — `approved` or `denied`.
   - `denial_reason` (`text`, required when `decision` is `denied`) — non-blank, at most 2,000 characters. Absent when `decision` is `approved`.
+
+**Edit.** Permission `edit_request`. The request is `pending` and `version` matches. An officer of the request's practice (with the patient still on their list) may edit only while `assigned_to` is null. An admin (`view_all`) may edit any `pending` request, including an assigned one. At least one editable field must be present. All filing rules (including `[today, today + 365]` in the requester's timezone and active coverage on `date_of_service`) are re-validated; any failures return `422 edit_invalid` with every issue and write nothing.
+
+```json
+{
+  "action": "edit",
+  "version": 1,
+  "date_of_service": "2026-12-10",
+  "editor_notes": "Updated date of service after patient rescheduled."
+}
+```
+
+**Withdraw.** Permission `withdraw_request`. The request is `pending` and `version` matches. An officer of the request's practice may withdraw only while `assigned_to` is null. An admin may withdraw any `pending` request. Sets `approval_status` to `withdrawn` and removes the request from the expiry loop. If already picked up, `assigned_to` and `assigned_at` stay set on the row.
+
+```json
+{
+  "action": "withdraw",
+  "version": 1,
+  "editor_notes": "Patient postponed procedure indefinitely."
+}
+```
+
+**Resubmit.** Permission `resubmit_request`. The request is `withdrawn` and `version` matches. An officer of the request's practice (with the patient still on their list) may resubmit only while `assigned_to` is null. An admin may resubmit any `withdrawn` request. Refuses with `409 orphaned_request` if `patient_id` or `requester_id` was deleted while withdrawn. Clears `assigned_to` and `assigned_at` to null, applies any updated fields in the body, re-runs every filing rule (including `[today, today + 365]` in the requester's timezone and active coverage; failures return `422 resubmit_invalid` with every issue), and sets `approval_status` back to `pending`.
+
+```json
+{
+  "action": "resubmit",
+  "version": 2,
+  "date_of_service": "2027-01-15",
+  "editor_notes": "Resubmitting with new procedure date."
+}
+```
 
 **Pick up.** Permission `pick_up_request`. The request is `pending` and unassigned. The caller is a reviewer, and the patient is not on the caller's list. Two reviewers cannot both win.
 
@@ -260,17 +372,18 @@ Arguments:
 { "action": "pick_up" }
 ```
 
-**Reassign.** Permission `reassign_request`. The request is `pending`. The target is a reviewer who does not treat this patient. The previous assignee stays in the workflow history.
+**Reassign.** Permission `reassign_request`. The request is `pending` and `version` matches. The target is a reviewer who does not treat this patient. The previous assignee stays in the workflow snapshots.
 
 ```json
-{ "action": "reassign", "assigned_to": "..." }
+{ "action": "reassign", "version": 2, "assigned_to": "..." }
 ```
 
-**Decide.** Permission `decide_request`. The caller is the assigned reviewer. The request is `pending`. On success the request becomes `approved` when every line is approved, `denied` when every line is denied, and `partial` when the lines are mixed. `last_reviewed_by` is the assigned reviewer.
+**Decide.** Permission `decide_request`. The caller is the assigned reviewer and does not treat this patient (re-checked at decision time). The request is `pending` and `version` matches. On success the request becomes `approved` when every line is approved, `denied` when every line is denied, and `partial` when the lines are mixed. `last_reviewed_by` is the assigned reviewer.
 
 ```json
 {
   "action": "decide",
+  "version": 2,
   "procedures": [
     { "line_number": 1, "decision": "approved" },
     { "line_number": 2, "decision": "denied", "denial_reason": "Imaging is not indicated for this diagnosis." }
@@ -280,14 +393,20 @@ Arguments:
 
 Returns:
 
-- **200** — the reviewer and admin projection from [ViewRequest](#viewrequest): `id`, `date_of_service`, `diagnosis`, `approval_status`, `procedures` (`line_number`, `code`, `code_system`, `units`, `decision`, `denial_reason`), `patient_id`, `health_plan_id`, `patient_name`, `practice_name`, `requester_notes`, `created_at`, `assigned_to`, `assigned_date`, `last_reviewed_by`, `last_reviewed_at`. `patient_name` and `practice_name` are read from the member and requester accounts. After `pick_up` or `reassign`, `approval_status` is still `pending` and `assigned_to` is the new reviewer. After `decide`, `approval_status` is `approved`, `denied`, or `partial`, and `last_reviewed_by` is set.
-- **400** `invalid_action` — `error.code`, `error.message`. The body has no `action`, or `action` is not one of the three values.
+- **200** — the caller's permission-based projection from [ViewRequest](#viewrequest) (without `events`). Officers receive the officer projection (omitting `assigned_to`, `assigned_at`, `last_reviewed_by`, `last_reviewed_at`, and `denial_reason`); reviewers and admins receive the reviewer projection. `version` is incremented by 1.
+- **400** `invalid_action` — `error.code`, `error.message`. The body has no `action`, or `action` is not one of the six values.
+- **400** `invalid_update` — `error.code`, `error.message`. Malformed fields, missing `version`, blank/overlong `editor_notes`, or an `edit` with no editable fields.
 - **403** `treating_conflict` — `error.code`, `error.message`. The caller or the reassign target treats this patient.
+- **403** `request_assigned` — `error.code`, `error.message`. An officer attempted `edit`, `withdraw`, or `resubmit` after the request was picked up.
 - **403** — `error.code`, `error.message`. `decide` when the caller is not the assigned reviewer, or the caller lacks the permission for the action.
 - **404** — `error.code`, `error.message`. The request is not visible to the caller.
 - **404** `unknown_reviewer` — `error.code`, `error.message`. `assigned_to` is not a reviewer.
+- **409** `version_conflict` — `error.code`, `error.message` (`"This request has been changed. Please refresh the page."`). Another update committed before this call.
 - **409** `already_assigned` — `error.code`, `error.message`. `pick_up` lost the race.
-- **409** `not_pending` — `error.code`, `error.message`. The request is expired or already decided.
+- **409** `not_pending` — `error.code`, `error.message`. The request is expired, withdrawn, or already decided.
+- **409** `not_withdrawn` — `error.code`, `error.message`. `resubmit` was called on a request that is not `withdrawn`.
+- **409** `orphaned_request` — `error.code`, `error.message`. `resubmit` cannot run because `patient_id` or `requester_id` was deleted.
+- **422** `edit_invalid` / `resubmit_invalid` — `error.code`, `error.message`, and `error.issues` (`field`, `code`, `message`) using the same issue codes as [SubmitRequest](#submitrequest).
 - **422** `decision_invalid` — `error.code`, `error.message`, and `error.issues` (`field`, `code`, `message`) for each missing line, extra line, missing reason, or reason on an approval.
 - **401** — `error.code` `session_invalid`, `error.message`.
 
@@ -301,6 +420,7 @@ Content-Type: application/json
 
 {
   "action": "decide",
+  "version": 2,
   "procedures": [
     { "line_number": 1, "decision": "approved" },
     { "line_number": 2, "decision": "denied", "denial_reason": "Imaging is not indicated for this diagnosis." }
@@ -313,9 +433,11 @@ Example return:
 ```http
 HTTP/1.1 200 OK
 Content-Type: application/json
+X-Request-Id: 33334444-5555-4666-8777-888899990000
 
 {
   "id": "9c0d1e2f-3333-4444-8555-666677778888",
+  "version": 3,
   "date_of_service": "2026-12-01",
   "diagnosis": "M54.5",
   "approval_status": "partial",
@@ -331,7 +453,7 @@ Content-Type: application/json
   "requester_notes": "Low back pain, conservative care completed.",
   "created_at": "2026-11-25T18:00:00Z",
   "assigned_to": "2b3c4d5e-6666-4777-8888-999900001111",
-  "assigned_date": "2026-11-25T18:10:00Z",
+  "assigned_at": "2026-11-25T18:10:00Z",
   "last_reviewed_by": "2b3c4d5e-6666-4777-8888-999900001111",
   "last_reviewed_at": "2026-11-25T18:20:00Z"
 }
@@ -475,7 +597,7 @@ Content-Type: application/json
 
 Requires an admin's bearer token. The path may name the caller's own account. Deletes that account. Every coverage row for the account is deleted in the same transaction, before the account. Those coverage deletes are kept only when the account delete commits. An officer or reviewer whose patient list is empty loses that `patients` row in the same transaction.
 
-The account stays, and so does every coverage row, when a request names the account, a workflow row names it, its own patient list is non-empty, or its id is on an officer or reviewer list. A request names the account as `patient_id`, `requester_id`, or `last_reviewed_by`. Apollo does not read `requests`. The database refuses the account delete, and the transaction rolls the coverage deletes back with it.
+The account stays, and so does every coverage row, when it is `patient_id` or `requester_id` on any `pending`, `approved`, `denied`, or `partial` request, is `assigned_to` on any `pending` request, has a non-empty patient list, or appears on an officer or reviewer list. An account that only appears in `expired` or `withdrawn` requests, was reassigned away, or was `last_reviewed_by` on a decided request may be deleted; workflow snapshots retain its display name and email. Apollo does not read `requests`. The database refuses the account delete, and the transaction rolls the coverage deletes back with it.
 
 Arguments:
 
@@ -487,7 +609,7 @@ Returns:
 - **401** `session_invalid` — `error.code`, `error.message`.
 - **403** — `error.code`, `error.message`. The caller is not an admin.
 - **404** — `error.code`, `error.message`. Unknown `user_id`.
-- **409** `account_in_use` — `error.code`, `error.message`. A request or a workflow row names the account, its own patient list is non-empty, or its id is on an officer or reviewer list. Nothing is deleted, including coverage.
+- **409** `account_in_use` — `error.code`, `error.message`. The account is referenced by an active or decided request as patient or requester, is assigned to a pending request, has a non-empty patient list, or is on an officer or reviewer list. Nothing is deleted, including coverage.
 
 Example call:
 
@@ -536,6 +658,7 @@ Returns:
 - **404** `unknown_user` — `error.code`, `error.message`.
 - **409** `coverage_member` — `error.code`, `error.message`. The account is not a member.
 - **409** `plan_id_already_registered` — `error.code`, `error.message`.
+- **409** `coverage_in_use` — `error.code`, `error.message`. Replacing this plan's dates would leave a `pending` request without coverage on its `date_of_service`.
 
 Example call:
 
@@ -607,8 +730,10 @@ Returns:
 - **404** `coverage_not_found` — `error.code`, `error.message`.
 - **409** `coverage_member` — `error.code`, `error.message`. The account is not a member.
 - **409** `plan_id_already_registered` — `error.code`, `error.message`.
+- **409** `coverage_in_use` — `error.code`, `error.message`. Replacing this plan's dates would leave a `pending` request without coverage on its `date_of_service`.
 - **409** `coverage_ended` — `error.code`, `error.message`. `is_primary` is true, this plan is not the primary, and its end date is before today in UTC.
 - **409** `primary_coverage` — `error.code`, `error.message`. This plan is primary, another plan exists, and the body sets `is_primary` to `false`.
+- **409** `coverage_in_use` — `error.code`, `error.message`. Narrowing `[coverage_start, coverage_end]` would leave a `pending` request without coverage on its `date_of_service`.
 
 Example call. This makes an existing plan the primary and leaves its dates and rules as stored.
 
@@ -643,7 +768,7 @@ Content-Type: application/json
 
 `DELETE /v1/accounts/{user_id}/coverage/{coverage_id}`
 
-The caller is that member, or an admin. Deletes that one plan and leaves the account and the member's other plans. A request that names the member stays. An officer or reviewer list that contains the member keeps that id.
+The caller is that member, or an admin. Deletes that one plan and leaves the account and the member's other plans. Refused with **409** `coverage_in_use` while any `pending` request references this plan. Decided, expired, and withdrawn requests referencing this plan are left untouched. An officer or reviewer list that contains the member keeps that id.
 
 Deleting the primary plan while another plan exists is **409** `primary_coverage`. The caller first marks another plan as primary with [UpdateCoverage](#updatecoverage), then deletes this one. Deleting the member's only plan leaves the member with no coverage. Deleting a plan that is not primary leaves the current primary in place.
 
@@ -663,6 +788,7 @@ Returns:
 - **404** `unknown_user` — `error.code`, `error.message`.
 - **404** `coverage_not_found` — `error.code`, `error.message`.
 - **409** `primary_coverage` — `error.code`, `error.message`. This plan is primary and another plan exists.
+- **409** `coverage_in_use` — `error.code`, `error.message`. A `pending` request references this coverage row.
 
 Example call:
 
@@ -848,7 +974,7 @@ Content-Type: application/json
   "name": "Maine Orthopedics",
   "email": "office-maine@example.com",
   "user_type": "officer",
-  "permissions": ["submit_request", "view_practice_requests", "view_clinical_note"],
+  "permissions": ["submit_request", "edit_request", "withdraw_request", "resubmit_request", "view_practice_requests", "view_clinical_note"],
   "practice_name": "Maine Orthopedics",
   "timezone": "America/New_York",
   "patient_ids": [
@@ -911,7 +1037,7 @@ Content-Type: application/json
   "name": "Maine Orthopedics",
   "email": "office-maine@example.com",
   "user_type": "officer",
-  "permissions": ["submit_request", "view_practice_requests", "view_clinical_note"],
+  "permissions": ["submit_request", "edit_request", "withdraw_request", "resubmit_request", "view_practice_requests", "view_clinical_note"],
   "practice_name": "Maine Orthopedics",
   "timezone": "America/New_York",
   "patient_ids": [
@@ -956,7 +1082,7 @@ Content-Type: application/json
   "name": "Maine Orthopedics",
   "email": "office-maine@example.com",
   "user_type": "officer",
-  "permissions": ["submit_request", "view_practice_requests", "view_clinical_note"],
+  "permissions": ["submit_request", "edit_request", "withdraw_request", "resubmit_request", "view_practice_requests", "view_clinical_note"],
   "practice_name": "Maine Orthopedics",
   "timezone": "America/New_York",
   "patient_ids": [
@@ -983,8 +1109,7 @@ Filter operators: `eq`, `neq`, `lt`, `lte`, `gt`, `gte`, `in`, `is_null`, `is_no
 Refusals, 400 `gaia_rejected` unless noted:
 
 - Unknown table, column, or operator.
-- A write to a column marked append-only.
-- `request_workflows.steps` replaced by an array that does not start with the previous steps — 409 `constraint_violation`.
+- An update or delete against an append-only table (`request_workflows`), or an update to a primary key or `created_at`.
 - `require_count` not met — 409, and a transaction rolls back.
 - A database constraint failure — 409 `constraint_violation`, with the constraint name and no row contents.
 - Service token missing or not matching `X-Actor-Service` — 401.
@@ -1078,6 +1203,7 @@ X-Actor-Service: milo
       "id": "9c0d1e2f-3333-4444-8555-666677778888",
       "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
       "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
+      "practice_name": "Maine Orthopedics",
       "procedures": [
         { "line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null },
         { "line_number": 2, "code": "72148", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null }
@@ -1088,6 +1214,7 @@ X-Actor-Service: milo
       "coverage_note": null,
       "requester_notes": "Low back pain, conservative care completed.",
       "approval_status": "pending",
+      "version": 1,
       "idempotency_key": "8f1c2d3e-4a5b-4678-9c0d-1e2f3a4b5c6d"
     }
   ]
@@ -1106,6 +1233,7 @@ Content-Type: application/json
       "id": "9c0d1e2f-3333-4444-8555-666677778888",
       "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
       "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
+      "practice_name": "Maine Orthopedics",
       "procedures": [
         { "line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null },
         { "line_number": 2, "code": "72148", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null }
@@ -1116,8 +1244,11 @@ Content-Type: application/json
       "coverage_note": null,
       "requester_notes": "Low back pain, conservative care completed.",
       "approval_status": "pending",
+      "assigned_to": null,
+      "assigned_at": null,
       "last_reviewed_by": null,
       "last_reviewed_at": null,
+      "version": 1,
       "idempotency_key": "8f1c2d3e-4a5b-4678-9c0d-1e2f3a4b5c6d",
       "created_at": "2026-11-25T18:00:00Z",
       "updated_at": "2026-11-25T18:00:00Z"
@@ -1142,12 +1273,12 @@ Without `require_count`, the matched rows are updated and the count is returned.
 Returns:
 
 - **200** — `count` (`int`), the number of rows updated.
-- **400** `gaia_rejected` — `error.code`, `error.message`. Unknown table or column, a primary key in `set`, or a write to an append-only column.
+- **400** `gaia_rejected` — `error.code`, `error.message`. Unknown table or column, a primary key or `created_at` in `set`, or an update against an append-only table (`request_workflows`).
 - **401** — `error.code`, `error.message`. The service token is missing or does not match `X-Actor-Service`.
 - **409** `row_count_mismatch` — `error.code`, `error.message`. `require_count` was set and the matched count differed. Nothing was updated.
-- **409** `constraint_violation` — `error.code`, `error.message`, `error.constraint`. Includes a `request_workflows.steps` array that does not start with the previous steps. Nothing was updated.
+- **409** `constraint_violation` — `error.code`, `error.message`, `error.constraint`. Nothing was updated.
 
-Example call. Pickup wins only when the request is still unassigned.
+Example call. Updating a `requests` row conditionally on `pending`, unassigned, and `version` (inside a transaction that also inserts the `picked_up` snapshot row).
 
 ```http
 POST /v1/rows/update HTTP/1.1
@@ -1157,14 +1288,17 @@ Content-Type: application/json
 X-Actor-Service: milo
 
 {
-  "table": "request_workflows",
+  "table": "requests",
   "filters": [
-    { "column": "request_id", "op": "eq", "value": "9c0d1e2f-3333-4444-8555-666677778888" },
-    { "column": "assigned_to", "op": "is_null" }
+    { "column": "id", "op": "eq", "value": "9c0d1e2f-3333-4444-8555-666677778888" },
+    { "column": "approval_status", "op": "eq", "value": "pending" },
+    { "column": "assigned_to", "op": "is_null" },
+    { "column": "version", "op": "eq", "value": 1 }
   ],
   "set": {
     "assigned_to": "2b3c4d5e-6666-4777-8888-999900001111",
-    "assigned_date": "2026-11-25T18:10:00Z"
+    "assigned_at": "2026-11-25T18:10:00Z",
+    "version": 2
   },
   "require_count": 1
 }
@@ -1234,16 +1368,16 @@ Arguments:
 
 - `operations` (array, required) — each object has `op` (`text`, required: `select`, `insert`, `update`, or `delete`) and the arguments of that operation. The operations run in order in one database transaction. A constraint failure or a `require_count` mismatch rolls the whole transaction back. The response is the per-operation results in order.
 
-[SubmitRequest](#submitrequest), a `decide` [UpdateRequest](#updaterequest), [SetPermissions](#setpermissions), [DeleteAccount](#deleteaccount), and expiry use this call. [DeleteAccount](#deleteaccount) deletes every coverage row for the account, then an empty patient list, then the account. A refused account delete rolls the coverage deletes back.
+[SubmitRequest](#submitrequest), every [UpdateRequest](#updaterequest) action, [SetPermissions](#setpermissions), [DeleteAccount](#deleteaccount), and expiry use this call. [DeleteAccount](#deleteaccount) deletes every coverage row for the account, then an empty patient list, then the account. A refused account delete rolls the coverage deletes back.
 
 Returns:
 
-- **200** — `results` (array), one entry per operation, in order. A `select` entry is `{ "rows": [ ... ] }`. An `insert` entry is `{ "rows": [ ... ] }`. An `update` entry is `{ "count": n }`.
+- **200** — `results` (array), one entry per operation, in order. A `select` entry is `{ "rows": [ ... ] }`. An `insert` entry is `{ "rows": [ ... ] }`. An `update` or `delete` entry is `{ "count": n }`.
 - **400** `gaia_rejected` — `error.code`, `error.message`. The same refusals as the single-operation calls. Nothing is committed.
 - **401** — `error.code`, `error.message`. The service token is missing or does not match `X-Actor-Service`.
 - **409** `row_count_mismatch` or `constraint_violation` — `error.code`, `error.message`, and `error.constraint` when a constraint failed. The whole transaction is rolled back.
 
-Example call. [SubmitRequest](#submitrequest) writes the request and its first workflow step together.
+Example call. [SubmitRequest](#submitrequest) writes the request and its initial snapshot row together.
 
 ```http
 POST /v1/transactions HTTP/1.1
@@ -1262,6 +1396,7 @@ X-Actor-Service: milo
           "id": "9c0d1e2f-3333-4444-8555-666677778888",
           "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
           "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
+          "practice_name": "Maine Orthopedics",
           "procedures": [
             { "line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null }
           ],
@@ -1270,6 +1405,7 @@ X-Actor-Service: milo
           "coverage_id": "a11ce001-1111-4222-8333-444455556601",
           "coverage_note": null,
           "approval_status": "pending",
+          "version": 1,
           "idempotency_key": "8f1c2d3e-4a5b-4678-9c0d-1e2f3a4b5c6d"
         }
       ]
@@ -1280,16 +1416,34 @@ X-Actor-Service: milo
       "rows": [
         {
           "request_id": "9c0d1e2f-3333-4444-8555-666677778888",
-          "steps": [
-            {
-              "action": "submitted",
-              "actor_kind": "user",
-              "actor_user_id": "1a2b3c4d-5555-4666-8777-888899990000",
-              "at": "2026-11-25T18:00:00Z",
-              "assigned_to": null,
-              "outcome": null
-            }
-          ]
+          "version": 1,
+          "action": "submitted",
+          "actor_kind": "user",
+          "changed_by": "1a2b3c4d-5555-4666-8777-888899990000",
+          "changed_by_name": "Maine Orthopedics",
+          "changed_by_email": "office-maine@example.com",
+          "changed_at": "2026-11-25T18:00:00Z",
+          "editor_notes": null,
+          "request_record": {
+            "id": "9c0d1e2f-3333-4444-8555-666677778888",
+            "version": 1,
+            "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
+            "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
+            "practice_name": "Maine Orthopedics",
+            "procedures": [
+              { "line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null }
+            ],
+            "diagnosis": "M54.5",
+            "date_of_service": "2026-12-01",
+            "coverage_id": "a11ce001-1111-4222-8333-444455556601",
+            "coverage_note": null,
+            "requester_notes": null,
+            "approval_status": "pending",
+            "assigned_to": null,
+            "assigned_at": null,
+            "last_reviewed_by": null,
+            "last_reviewed_at": null
+          }
         }
       ]
     }
@@ -1311,6 +1465,7 @@ Content-Type: application/json
           "id": "9c0d1e2f-3333-4444-8555-666677778888",
           "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
           "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
+          "practice_name": "Maine Orthopedics",
           "procedures": [
             { "line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null }
           ],
@@ -1320,8 +1475,11 @@ Content-Type: application/json
           "coverage_note": null,
           "requester_notes": null,
           "approval_status": "pending",
+          "assigned_to": null,
+          "assigned_at": null,
           "last_reviewed_by": null,
           "last_reviewed_at": null,
+          "version": 1,
           "idempotency_key": "8f1c2d3e-4a5b-4678-9c0d-1e2f3a4b5c6d",
           "created_at": "2026-11-25T18:00:00Z",
           "updated_at": "2026-11-25T18:00:00Z"
@@ -1331,21 +1489,36 @@ Content-Type: application/json
     {
       "rows": [
         {
+          "snapshot_id": "aaaa1111-1111-4222-8333-444455550001",
           "request_id": "9c0d1e2f-3333-4444-8555-666677778888",
-          "assigned_to": null,
-          "assigned_date": null,
-          "outcome": null,
-          "reviewer_notes": null,
-          "steps": [
-            {
-              "action": "submitted",
-              "actor_kind": "user",
-              "actor_user_id": "1a2b3c4d-5555-4666-8777-888899990000",
-              "at": "2026-11-25T18:00:00Z",
-              "assigned_to": null,
-              "outcome": null
-            }
-          ]
+          "version": 1,
+          "action": "submitted",
+          "actor_kind": "user",
+          "changed_by": "1a2b3c4d-5555-4666-8777-888899990000",
+          "changed_by_name": "Maine Orthopedics",
+          "changed_by_email": "office-maine@example.com",
+          "changed_at": "2026-11-25T18:00:00Z",
+          "editor_notes": null,
+          "request_record": {
+            "id": "9c0d1e2f-3333-4444-8555-666677778888",
+            "version": 1,
+            "patient_id": "6b9f1c2a-1111-4222-8333-444455556666",
+            "requester_id": "1a2b3c4d-5555-4666-8777-888899990000",
+            "practice_name": "Maine Orthopedics",
+            "procedures": [
+              { "line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": null }
+            ],
+            "diagnosis": "M54.5",
+            "date_of_service": "2026-12-01",
+            "coverage_id": "a11ce001-1111-4222-8333-444455556601",
+            "coverage_note": null,
+            "requester_notes": null,
+            "approval_status": "pending",
+            "assigned_to": null,
+            "assigned_at": null,
+            "last_reviewed_by": null,
+            "last_reviewed_at": null
+          }
         }
       ]
     }

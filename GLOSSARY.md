@@ -95,7 +95,7 @@ The **Reviewer**'s written reason for denying a **Procedure line**.
 _Avoid_: rejection message, note, rationale
 
 **Status**:
-Where an **Authorization request** stands: pending, approved, denied, partial, or expired.
+Where an **Authorization request** stands: pending, approved, denied, partial, expired, or withdrawn.
 _Avoid_: state, auth status
 
 **Pending**:
@@ -118,6 +118,22 @@ _Avoid_: mixed, split decision
 A pending **Authorization request** whose **Date of service** passed with no **Decision**.
 _Avoid_: lapsed, timed out, void
 
+**Withdrawn**:
+A pending **Authorization request** pulled back before a **Decision**. It leaves the expiry loop and may be resubmitted.
+_Avoid_: deleted, cancelled, void
+
+**Edit**:
+A change to the clinical or coverage fields of a pending **Authorization request**, recorded as a new snapshot.
+_Avoid_: patch, mutate
+
+**Withdraw**:
+Pulling back a pending **Authorization request** so it leaves the queue and the expiry loop while keeping its record for audit.
+_Avoid_: delete, cancel, archive
+
+**Resubmit**:
+Returning a **Withdrawn** **Authorization request** to pending, clearing any prior **Assignment**, and re-checking every filing rule.
+_Avoid_: reopen, restore
+
 **Audit event**:
-An immutable record of who took an action on an **Authorization request**, and when.
+An immutable snapshot record of who took an action on an **Authorization request**, when, and the resulting request row.
 _Avoid_: log, history, trail
