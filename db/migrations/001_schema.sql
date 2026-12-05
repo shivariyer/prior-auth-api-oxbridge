@@ -138,6 +138,9 @@ BEGIN
   RETURN perms <@ ARRAY[
     'view_own_requests',
     'submit_request',
+    'edit_request',
+    'withdraw_request',
+    'resubmit_request',
     'view_practice_requests',
     'view_queue',
     'pick_up_request',
@@ -360,7 +363,7 @@ BEGIN
   IF n < 1 THEN
     RETURN false;
   END IF;
-  IF approval_status IN ('pending', 'expired') THEN
+  IF approval_status IN ('pending', 'expired', 'withdrawn') THEN
     RETURN pending_count = n;
   ELSIF approval_status = 'approved' THEN
     RETURN approved_count = n;
@@ -370,118 +373,6 @@ BEGIN
     RETURN pending_count = 0 AND approved_count > 0 AND denied_count > 0;
   END IF;
   RETURN false;
-END;
-$$;
-
--- Shape of one request's audit trail. This cannot see other tables, so it
--- does not check that the submitter is the requester or that the decided
--- step names last_reviewed_by. The deferred trigger does that.
--- The first step is submitted, and submitted does not appear again. Times do
--- not go backwards. At most one decided step and one expired step: a decision
--- is final, and expiry happens once. expired is the only system step, and its
--- actor is null. pickup and reassign name the reviewer in assigned_to.
--- decided carries the outcome and does not also carry assigned_to; the
--- current assignee lives on the workflow row.
-CREATE FUNCTION app.steps_valid(steps jsonb) RETURNS boolean
-LANGUAGE plpgsql
-IMMUTABLE
-SET search_path = app, pg_catalog
-AS $$
-DECLARE
-  n int;
-  i int;
-  elem jsonb;
-  keys text[];
-  action text;
-  actor_kind text;
-  at_time timestamptz;
-  previous_at timestamptz;
-  decided_count int := 0;
-  expired_count int := 0;
-BEGIN
-  IF jsonb_typeof(steps) IS DISTINCT FROM 'array' THEN
-    RETURN false;
-  END IF;
-  n := jsonb_array_length(steps);
-  IF n < 1 THEN
-    RETURN false;
-  END IF;
-
-  FOR i IN 0 .. n - 1 LOOP
-    elem := steps -> i;
-    IF jsonb_typeof(elem) IS DISTINCT FROM 'object' THEN
-      RETURN false;
-    END IF;
-    SELECT coalesce(array_agg(k ORDER BY k), '{}') INTO keys
-    FROM jsonb_object_keys(elem) AS k;
-    IF keys <> ARRAY['action', 'actor_kind', 'actor_user_id', 'assigned_to', 'at', 'outcome'] THEN
-      RETURN false;
-    END IF;
-
-    action := elem ->> 'action';
-    actor_kind := elem ->> 'actor_kind';
-    IF action NOT IN ('submitted', 'picked_up', 'reassigned', 'decided', 'expired')
-       OR actor_kind NOT IN ('user', 'system') THEN
-      RETURN false;
-    END IF;
-    -- History starts at submission. A second submitted step would mean the
-    -- request was filed twice into the same trail.
-    IF i = 0 THEN
-      IF action <> 'submitted' THEN
-        RETURN false;
-      END IF;
-    ELSIF action = 'submitted' THEN
-      RETURN false;
-    END IF;
-
-    IF jsonb_typeof(elem -> 'at') IS DISTINCT FROM 'string' THEN
-      RETURN false;
-    END IF;
-    at_time := app.timestamptz_or_null(elem ->> 'at');
-    -- Equal timestamps are allowed: two steps can be written in one commit.
-    IF at_time IS NULL OR (previous_at IS NOT NULL AND at_time < previous_at) THEN
-      RETURN false;
-    END IF;
-    previous_at := at_time;
-
-    IF action = 'expired' THEN
-      expired_count := expired_count + 1;
-      IF actor_kind <> 'system'
-         OR jsonb_typeof(elem -> 'actor_user_id') IS DISTINCT FROM 'null'
-         OR jsonb_typeof(elem -> 'assigned_to') IS DISTINCT FROM 'null'
-         OR jsonb_typeof(elem -> 'outcome') IS DISTINCT FROM 'null' THEN
-        RETURN false;
-      END IF;
-    ELSE
-      IF actor_kind <> 'user' OR app.uuid_or_null(elem ->> 'actor_user_id') IS NULL THEN
-        RETURN false;
-      END IF;
-      IF action IN ('picked_up', 'reassigned') THEN
-        IF app.uuid_or_null(elem ->> 'assigned_to') IS NULL THEN
-          RETURN false;
-        END IF;
-        IF jsonb_typeof(elem -> 'outcome') IS DISTINCT FROM 'null' THEN
-          RETURN false;
-        END IF;
-      ELSIF action = 'decided' THEN
-        decided_count := decided_count + 1;
-        IF jsonb_typeof(elem -> 'assigned_to') IS DISTINCT FROM 'null' THEN
-          RETURN false;
-        END IF;
-        IF (elem ->> 'outcome') NOT IN ('approved', 'denied', 'partial') THEN
-          RETURN false;
-        END IF;
-      ELSE
-        -- submitted
-        IF jsonb_typeof(elem -> 'assigned_to') IS DISTINCT FROM 'null'
-           OR jsonb_typeof(elem -> 'outcome') IS DISTINCT FROM 'null' THEN
-          RETURN false;
-        END IF;
-      END IF;
-    END IF;
-  END LOOP;
-
-  RETURN decided_count <= 1 AND expired_count <= 1;
 END;
 $$;
 
@@ -499,219 +390,99 @@ BEGIN
     RAISE EXCEPTION 'created_at is immutable'
       USING ERRCODE = '23514', CONSTRAINT = TG_TABLE_NAME || '_created_at_immutable';
   END IF;
-  -- users has no updated_at. Only the request row records its last change.
-  IF TG_TABLE_NAME = 'requests' THEN
-    NEW.updated_at := clock_timestamp();
-  END IF;
   RETURN NEW;
 END;
 $$;
 
--- Requests and their workflow rows are the audit record. DELETE is refused
--- even for the table owner. TRUNCATE does not fire DELETE triggers, so both
--- statements have their own trigger calling this function.
+-- Guard updates to requests: created_at, id, patient_id, requester_id,
+-- practice_name, and idempotency_key are immutable; terminal statuses
+-- (approved, denied, partial, expired) cannot be modified; version must
+-- increment by exactly 1; updated_at is stamped with clock_timestamp().
+CREATE FUNCTION app.guard_requests_update() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = app, pg_catalog
+AS $$
+BEGIN
+  IF NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+    RAISE EXCEPTION 'created_at is immutable'
+      USING ERRCODE = '23514', CONSTRAINT = 'requests_created_at_immutable';
+  END IF;
+  IF OLD.approval_status IN ('approved', 'denied', 'partial', 'expired') THEN
+    RAISE EXCEPTION 'decided and expired requests cannot be modified'
+      USING ERRCODE = '23514', CONSTRAINT = 'requests_terminal_immutable';
+  END IF;
+  IF NEW.id IS DISTINCT FROM OLD.id
+     OR NEW.patient_id IS DISTINCT FROM OLD.patient_id
+     OR NEW.requester_id IS DISTINCT FROM OLD.requester_id
+     OR NEW.practice_name IS DISTINCT FROM OLD.practice_name
+     OR NEW.idempotency_key IS DISTINCT FROM OLD.idempotency_key THEN
+    RAISE EXCEPTION 'immutable request identity fields cannot change'
+      USING ERRCODE = '23514', CONSTRAINT = 'requests_identity_immutable';
+  END IF;
+  IF NEW.version IS DISTINCT FROM OLD.version + 1 THEN
+    RAISE EXCEPTION 'request version must increment by 1'
+      USING ERRCODE = '23514', CONSTRAINT = 'requests_version_monotonic';
+  END IF;
+  NEW.updated_at := clock_timestamp();
+  RETURN NEW;
+END;
+$$;
+
+-- Requests and their workflow snapshots are the audit record. DELETE and
+-- TRUNCATE are refused even for the table owner. request_workflows also
+-- refuses UPDATE so snapshots are strictly append-only.
 CREATE FUNCTION app.reject_audit_delete() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = app, pg_catalog
 AS $$
 BEGIN
+  IF TG_TABLE_NAME = 'request_workflows' AND TG_OP = 'UPDATE' THEN
+    RAISE EXCEPTION 'request_workflows rows are append-only and cannot be updated'
+      USING ERRCODE = '23514', CONSTRAINT = 'request_workflows_no_update';
+  END IF;
   RAISE EXCEPTION '% rows cannot be deleted', TG_TABLE_NAME
     USING ERRCODE = '23514', CONSTRAINT = TG_TABLE_NAME || '_no_delete';
 END;
 $$;
 
--- steps may grow and may stay the same. It may not shrink, and no existing
--- element may change. jsonb comparison ignores key order, so rewriting the
--- same object with its keys in a different order is not a change. An update
--- that only sets assigned_to, and passes the old steps through, is allowed.
-CREATE FUNCTION app.steps_append_only() RETURNS trigger
+-- A coverage row cannot be deleted or narrowed so that any pending request
+-- referencing it would lose coverage on its date_of_service. Decided, expired,
+-- and withdrawn requests are not affected. SECURITY DEFINER lets apollo_svc
+-- trigger this check without granting apollo_svc direct reads on requests.
+CREATE FUNCTION app.protect_pending_coverage() RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
 SET search_path = app, pg_catalog
 AS $$
-DECLARE
-  old_n int;
-  i int;
 BEGIN
-  IF jsonb_typeof(OLD.steps) IS DISTINCT FROM 'array'
-     OR jsonb_typeof(NEW.steps) IS DISTINCT FROM 'array'
-     OR jsonb_array_length(NEW.steps) < jsonb_array_length(OLD.steps) THEN
-    RAISE EXCEPTION 'request_workflows.steps cannot be shortened'
-      USING ERRCODE = '23514', CONSTRAINT = 'request_workflows_steps_append_only';
-  END IF;
-  old_n := jsonb_array_length(OLD.steps);
-  FOR i IN 0 .. old_n - 1 LOOP
-    IF (NEW.steps -> i) IS DISTINCT FROM (OLD.steps -> i) THEN
-      RAISE EXCEPTION 'request_workflows.steps prefix cannot change'
-        USING ERRCODE = '23514', CONSTRAINT = 'request_workflows_steps_append_only';
+  IF TG_OP = 'DELETE' THEN
+    IF EXISTS (
+      SELECT 1 FROM app.requests AS r
+      WHERE r.coverage_id = OLD.coverage_id AND r.approval_status = 'pending'
+    ) THEN
+      RAISE EXCEPTION 'coverage is referenced by a pending request'
+        USING ERRCODE = '23514', CONSTRAINT = 'coverage_in_use';
     END IF;
-  END LOOP;
+    RETURN OLD;
+  END IF;
+  IF NEW.patient_id IS DISTINCT FROM OLD.patient_id
+     OR NEW.coverage_start IS DISTINCT FROM OLD.coverage_start
+     OR NEW.coverage_end IS DISTINCT FROM OLD.coverage_end THEN
+    IF EXISTS (
+      SELECT 1 FROM app.requests AS r
+      WHERE r.coverage_id = OLD.coverage_id
+        AND r.approval_status = 'pending'
+        AND (
+          r.patient_id IS DISTINCT FROM NEW.patient_id
+          OR r.date_of_service < NEW.coverage_start
+          OR r.date_of_service > NEW.coverage_end
+        )
+    ) THEN
+      RAISE EXCEPTION 'coverage update would leave a pending request uncovered'
+        USING ERRCODE = '23514', CONSTRAINT = 'coverage_in_use';
+    END IF;
+  END IF;
   RETURN NEW;
-END;
-$$;
-
--- Facts that span requests and request_workflows. The trigger is deferred to
--- commit, so a transaction can insert the request and then the workflow row.
--- An immediate check would reject the request insert for having no workflow yet.
--- The same function runs after either table changes.
---
--- What it requires at commit:
---   both rows exist
---   the requester is an officer, and a reviewer id really is a reviewer
---   outcome is null while pending or expired, and otherwise equals the status
---   the first step was submitted by that requester
---   a decided status has one decided step naming last_reviewed_by and that status
---   an expired status has the system expired step, and no other status does
---   assigned_to and assigned_date match the latest pickup or reassign step
--- The reassign actor may be an admin. Only assigned_to has to be a reviewer.
-CREATE FUNCTION app.enforce_request_consistency() RETURNS trigger
-LANGUAGE plpgsql
-SET search_path = app, pg_catalog
-AS $$
-DECLARE
-  req_id uuid;
-  req_status text;
-  req_requester uuid;
-  req_reviewer uuid;
-  wf_outcome text;
-  wf_assigned_to uuid;
-  wf_assigned_date timestamptz;
-  wf_steps jsonb;
-  step jsonb;
-  decided jsonb;
-  expired jsonb;
-  actor uuid;
-  assignee uuid;
-  last_assignee uuid;
-  last_assigned_at timestamptz;
-BEGIN
-  -- The trigger is on both tables. The request id is the primary key on one
-  -- and the foreign key on the other.
-  IF TG_TABLE_NAME = 'requests' THEN
-    req_id := NEW.id;
-  ELSE
-    req_id := NEW.request_id;
-  END IF;
-
-  SELECT r.approval_status, r.requester_id, r.last_reviewed_by
-    INTO req_status, req_requester, req_reviewer
-  FROM app.requests AS r
-  WHERE r.id = req_id;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'workflow row has no request'
-      USING ERRCODE = '23514', CONSTRAINT = 'requests_workflow_required';
-  END IF;
-
-  SELECT w.outcome, w.assigned_to, w.assigned_date, w.steps
-    INTO wf_outcome, wf_assigned_to, wf_assigned_date, wf_steps
-  FROM app.request_workflows AS w
-  WHERE w.request_id = req_id;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'a request requires its workflow row in the same transaction'
-      USING ERRCODE = '23514', CONSTRAINT = 'requests_workflow_required';
-  END IF;
-
-  IF NOT EXISTS (
-    SELECT 1 FROM app.users AS u
-    WHERE u.id = req_requester AND u.user_type = 'officer'
-  ) THEN
-    RAISE EXCEPTION 'requester must be an officer'
-      USING ERRCODE = '23514', CONSTRAINT = 'requests_requester_is_officer';
-  END IF;
-
-  IF req_reviewer IS NOT NULL AND NOT EXISTS (
-    SELECT 1 FROM app.users AS u
-    WHERE u.id = req_reviewer AND u.user_type = 'reviewer'
-  ) THEN
-    RAISE EXCEPTION 'deciding reviewer must be a reviewer'
-      USING ERRCODE = '23514', CONSTRAINT = 'requests_reviewer_is_reviewer';
-  END IF;
-
-  IF wf_assigned_to IS NOT NULL AND NOT EXISTS (
-    SELECT 1 FROM app.users AS u
-    WHERE u.id = wf_assigned_to AND u.user_type = 'reviewer'
-  ) THEN
-    RAISE EXCEPTION 'assignee must be a reviewer'
-      USING ERRCODE = '23514', CONSTRAINT = 'workflow_assignee_is_reviewer';
-  END IF;
-
-  IF req_status IN ('pending', 'expired') THEN
-    IF wf_outcome IS NOT NULL THEN
-      RAISE EXCEPTION 'outcome is set only when the request is decided'
-        USING ERRCODE = '23514', CONSTRAINT = 'workflow_outcome_matches_status';
-    END IF;
-  ELSIF wf_outcome IS DISTINCT FROM req_status THEN
-    RAISE EXCEPTION 'outcome must match approval_status'
-      USING ERRCODE = '23514', CONSTRAINT = 'workflow_outcome_matches_status';
-  END IF;
-
-  IF (wf_steps -> 0 ->> 'action') IS DISTINCT FROM 'submitted'
-     OR app.uuid_or_null(wf_steps -> 0 ->> 'actor_user_id') IS DISTINCT FROM req_requester THEN
-    RAISE EXCEPTION 'the first step must be submitted by the requester'
-      USING ERRCODE = '23514', CONSTRAINT = 'workflow_submitted_by_requester';
-  END IF;
-
-  decided := NULL;
-  expired := NULL;
-  last_assignee := NULL;
-  last_assigned_at := NULL;
-  FOR step IN SELECT value FROM jsonb_array_elements(wf_steps) AS t(value) LOOP
-    IF step ->> 'action' = 'decided' AND decided IS NULL THEN
-      decided := step;
-    ELSIF step ->> 'action' = 'expired' AND expired IS NULL THEN
-      expired := step;
-    END IF;
-    IF step ->> 'actor_user_id' IS NOT NULL THEN
-      actor := app.uuid_or_null(step ->> 'actor_user_id');
-      IF NOT EXISTS (SELECT 1 FROM app.users AS u WHERE u.id = actor) THEN
-        RAISE EXCEPTION 'step actor must be an account'
-          USING ERRCODE = '23514', CONSTRAINT = 'workflow_step_actor_exists';
-      END IF;
-    END IF;
-    -- Later assignment steps replace earlier ones. The row's assigned_to has
-    -- to match whatever this walk saw last.
-    IF step ->> 'action' IN ('picked_up', 'reassigned') THEN
-      assignee := app.uuid_or_null(step ->> 'assigned_to');
-      IF NOT EXISTS (
-        SELECT 1 FROM app.users AS u
-        WHERE u.id = assignee AND u.user_type = 'reviewer'
-      ) THEN
-        RAISE EXCEPTION 'pickup and reassign name a reviewer'
-          USING ERRCODE = '23514', CONSTRAINT = 'workflow_step_assignee_is_reviewer';
-      END IF;
-      last_assignee := assignee;
-      last_assigned_at := app.timestamptz_or_null(step ->> 'at');
-    END IF;
-  END LOOP;
-
-  IF req_status IN ('approved', 'denied', 'partial') THEN
-    IF decided IS NULL
-       OR app.uuid_or_null(decided ->> 'actor_user_id') IS DISTINCT FROM req_reviewer
-       OR (decided ->> 'outcome') IS DISTINCT FROM req_status THEN
-      RAISE EXCEPTION 'decided step must name the reviewer and the status'
-        USING ERRCODE = '23514', CONSTRAINT = 'requests_decided_step_matches_reviewer';
-    END IF;
-  ELSIF decided IS NOT NULL THEN
-    RAISE EXCEPTION 'a pending or expired request has no decided step'
-      USING ERRCODE = '23514', CONSTRAINT = 'requests_decided_step_matches_reviewer';
-  END IF;
-
-  IF req_status = 'expired' THEN
-    IF expired IS NULL THEN
-      RAISE EXCEPTION 'an expired request needs an expired step'
-        USING ERRCODE = '23514', CONSTRAINT = 'requests_expired_step';
-    END IF;
-  ELSIF expired IS NOT NULL THEN
-    RAISE EXCEPTION 'only an expired request has an expired step'
-      USING ERRCODE = '23514', CONSTRAINT = 'requests_expired_step';
-  END IF;
-
-  IF wf_assigned_to IS DISTINCT FROM last_assignee
-     OR wf_assigned_date IS DISTINCT FROM last_assigned_at THEN
-    RAISE EXCEPTION 'assignment must match the latest pickup or reassign step'
-      USING ERRCODE = '23514', CONSTRAINT = 'workflow_assignment_matches_steps';
-  END IF;
-
-  RETURN NULL;
 END;
 $$;
 
@@ -912,29 +683,32 @@ CREATE TABLE app.patients (
   patient_ids uuid[] NOT NULL
 );
 
--- Written only after Milo's filing rules pass. Practice name and timezone are
--- read from the requester's account. idempotency_key is unique per requester;
--- several nulls are allowed, because PostgreSQL treats nulls as distinct in a
--- unique constraint. A request with no key is a normal submission from the UI.
+-- Written only after Milo's filing rules pass. practice_name is pinned from
+-- the requester at filing. idempotency_key is unique per requester; several
+-- nulls are allowed, because PostgreSQL treats nulls as distinct in a unique
+-- constraint. Conditional delete rules for patient_id, requester_id,
+-- coverage_id, assigned_to, and last_reviewed_by are enforced by triggers.
 CREATE TABLE app.requests (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  patient_id uuid NOT NULL REFERENCES app.users (id) ON DELETE RESTRICT,
-  requester_id uuid NOT NULL REFERENCES app.users (id) ON DELETE RESTRICT,
+  patient_id uuid NOT NULL,
+  requester_id uuid NOT NULL,
+  practice_name text NOT NULL,
   procedures jsonb NOT NULL,
   diagnosis text NOT NULL,
   date_of_service date NOT NULL,
-  -- The plan chosen at filing. Null when no single plan covered the date, or
-  -- when more than one non-primary plan did. Removing the coverage row clears
-  -- this and leaves the request.
-  coverage_id uuid REFERENCES app.patient_health_coverage (coverage_id) ON DELETE SET NULL,
+  coverage_id uuid NOT NULL,
   coverage_note text,
   requester_notes text,
   approval_status text NOT NULL,
-  last_reviewed_by uuid REFERENCES app.users (id) ON DELETE RESTRICT,
+  assigned_to uuid,
+  assigned_at timestamptz,
+  last_reviewed_by uuid,
   last_reviewed_at timestamptz,
+  version integer NOT NULL DEFAULT 1,
   idempotency_key text,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT requests_practice_name_present CHECK (char_length(btrim(practice_name)) > 0),
   -- Format only. M54 and M54.5 both match. A real code catalog is out of scope.
   CONSTRAINT requests_diagnosis_format CHECK (
     diagnosis ~ '^[A-Z][0-9][0-9A-Z](\.[0-9A-Z]{1,4})?$'
@@ -943,14 +717,17 @@ CREATE TABLE app.requests (
     requester_notes IS NULL OR char_length(requester_notes) <= 10000
   ),
   CONSTRAINT requests_status_known CHECK (
-    approval_status IN ('pending', 'approved', 'denied', 'partial', 'expired')
+    approval_status IN ('pending', 'approved', 'denied', 'partial', 'expired', 'withdrawn')
+  ),
+  CONSTRAINT requests_assignment_pair CHECK (
+    (assigned_to IS NULL AND assigned_at IS NULL)
+    OR (assigned_to IS NOT NULL AND assigned_at IS NOT NULL)
   ),
   -- The audit bug this exists to make impossible: approved, denied, or partial
-  -- with nobody recorded. pending and expired have no reviewer. The deferred
-  -- trigger then requires the decided step to name this same person.
+  -- with nobody recorded. pending, expired, and withdrawn have no reviewer.
   CONSTRAINT requests_reviewer_required CHECK (
     (
-      approval_status IN ('pending', 'expired')
+      approval_status IN ('pending', 'expired', 'withdrawn')
       AND last_reviewed_by IS NULL
       AND last_reviewed_at IS NULL
     )
@@ -960,6 +737,7 @@ CREATE TABLE app.requests (
       AND last_reviewed_at IS NOT NULL
     )
   ),
+  CONSTRAINT requests_version_positive CHECK (version >= 1),
   CONSTRAINT requests_procedure_lines_well_formed CHECK (app.procedure_lines_well_formed(procedures)),
   CONSTRAINT requests_procedure_lines_match_status CHECK (
     app.procedure_lines_match_status(procedures, approval_status)
@@ -967,39 +745,69 @@ CREATE TABLE app.requests (
   CONSTRAINT requests_idempotency_key_unique UNIQUE (requester_id, idempotency_key)
 );
 
--- One row per request, written in the same transaction. assigned_to is who
--- holds it now. steps is the whole history, so a reassignment does not erase
--- the earlier reviewer. outcome stays null for pending and expired; expiry is
--- not a clinical decision.
+-- Append-only snapshot log. Every insert or update to requests writes one
+-- immutable row here in the same transaction. Actor display name and email
+-- are snapshotted so audit history survives account deletion.
 CREATE TABLE app.request_workflows (
-  request_id uuid PRIMARY KEY REFERENCES app.requests (id) ON DELETE RESTRICT,
-  assigned_to uuid REFERENCES app.users (id) ON DELETE RESTRICT,
-  assigned_date timestamptz,
-  outcome text,
-  reviewer_notes text,
-  steps jsonb NOT NULL,
-  -- The two assignment columns move together. Which reviewer, and whether that
-  -- agrees with the steps, is the deferred trigger's job.
-  CONSTRAINT workflow_assignment_pair CHECK (
-    (assigned_to IS NULL AND assigned_date IS NULL)
-    OR (assigned_to IS NOT NULL AND assigned_date IS NOT NULL)
+  snapshot_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  request_id uuid NOT NULL REFERENCES app.requests (id) ON DELETE RESTRICT,
+  version integer NOT NULL,
+  action text NOT NULL,
+  actor_kind text NOT NULL,
+  changed_by uuid,
+  changed_by_name text,
+  changed_by_email text,
+  changed_at timestamptz NOT NULL DEFAULT now(),
+  request_record jsonb NOT NULL,
+  editor_notes text,
+  CONSTRAINT request_workflows_request_version_unique UNIQUE (request_id, version),
+  CONSTRAINT request_workflows_version_positive CHECK (version >= 1),
+  CONSTRAINT request_workflows_action_known CHECK (
+    action IN ('submitted', 'edited', 'picked_up', 'reassigned', 'decided', 'withdrawn', 'resubmitted', 'expired')
   ),
-  CONSTRAINT workflow_outcome_known CHECK (
-    outcome IS NULL OR outcome IN ('approved', 'denied', 'partial')
+  CONSTRAINT request_workflows_actor_kind_known CHECK (
+    actor_kind IN ('user', 'system')
   ),
-  CONSTRAINT workflow_steps_valid CHECK (app.steps_valid(steps))
+  CONSTRAINT request_workflows_actor_fields CHECK (
+    (
+      actor_kind = 'system'
+      AND action = 'expired'
+      AND changed_by IS NULL
+      AND changed_by_name IS NULL
+      AND changed_by_email IS NULL
+    )
+    OR (
+      actor_kind = 'user'
+      AND action <> 'expired'
+      AND changed_by IS NOT NULL
+      AND changed_by_name IS NOT NULL
+      AND char_length(btrim(changed_by_name)) > 0
+      AND changed_by_email IS NOT NULL
+      AND char_length(btrim(changed_by_email)) > 0
+    )
+  ),
+  CONSTRAINT request_workflows_version1_submitted CHECK (
+    version <> 1 OR action = 'submitted'
+  ),
+  CONSTRAINT request_workflows_editor_notes_valid CHECK (
+    editor_notes IS NULL OR (char_length(btrim(editor_notes)) > 0 AND char_length(editor_notes) <= 2000)
+  ),
+  CONSTRAINT request_workflows_record_object CHECK (jsonb_typeof(request_record) = 'object')
 );
 
--- Reads the design actually does: a member's requests, the expiry scan of
--- pending rows, a reviewer's current assignments, and "is this member on
--- this list?". Practice name and timezone are read from the requester.
+-- Reads the design actually does: a member's requests, a practice's requests,
+-- the expiry scan of pending rows, a reviewer's current assignments, snapshots
+-- by request/version, and "is this member on this list?".
 CREATE INDEX requests_patient_id_idx ON app.requests (patient_id);
+CREATE INDEX requests_practice_name_idx ON app.requests (practice_name);
 CREATE INDEX requests_pending_by_service_date
   ON app.requests (date_of_service)
   WHERE approval_status = 'pending';
-CREATE INDEX request_workflows_assigned_to_idx
-  ON app.request_workflows (assigned_to)
+CREATE INDEX requests_assigned_to_idx
+  ON app.requests (assigned_to)
   WHERE assigned_to IS NOT NULL;
+CREATE INDEX request_workflows_request_id_idx
+  ON app.request_workflows (request_id, version);
 CREATE INDEX patients_patient_ids_idx ON app.patients USING gin (patient_ids);
 
 -- ---------------------------------------------------------------------------
@@ -1013,10 +821,10 @@ BEFORE UPDATE ON app.users
 FOR EACH ROW
 EXECUTE FUNCTION app.reject_created_at_change();
 
-CREATE TRIGGER requests_touch_updated_at
+CREATE TRIGGER requests_guard_update
 BEFORE UPDATE ON app.requests
 FOR EACH ROW
-EXECUTE FUNCTION app.reject_created_at_change();
+EXECUTE FUNCTION app.guard_requests_update();
 
 CREATE TRIGGER requests_no_delete
 BEFORE DELETE ON app.requests
@@ -1026,6 +834,11 @@ EXECUTE FUNCTION app.reject_audit_delete();
 CREATE TRIGGER requests_no_truncate
 BEFORE TRUNCATE ON app.requests
 FOR EACH STATEMENT
+EXECUTE FUNCTION app.reject_audit_delete();
+
+CREATE TRIGGER request_workflows_no_update
+BEFORE UPDATE ON app.request_workflows
+FOR EACH ROW
 EXECUTE FUNCTION app.reject_audit_delete();
 
 CREATE TRIGGER request_workflows_no_delete
@@ -1038,10 +851,177 @@ BEFORE TRUNCATE ON app.request_workflows
 FOR EACH STATEMENT
 EXECUTE FUNCTION app.reject_audit_delete();
 
-CREATE TRIGGER request_workflows_steps_append_only
-BEFORE UPDATE ON app.request_workflows
+CREATE TRIGGER coverage_protect_pending
+BEFORE DELETE OR UPDATE ON app.patient_health_coverage
 FOR EACH ROW
-EXECUTE FUNCTION app.steps_append_only();
+EXECUTE FUNCTION app.protect_pending_coverage();
+
+-- Facts that span requests and request_workflows. Declared after the tables so
+-- %ROWTYPE variables resolve cleanly.
+CREATE FUNCTION app.enforce_request_consistency() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = app, pg_catalog
+AS $$
+DECLARE
+  req_id uuid;
+  r app.requests%ROWTYPE;
+  latest app.request_workflows%ROWTYPE;
+  first_snap app.request_workflows%ROWTYPE;
+  snap app.request_workflows%ROWTYPE;
+  decided_count int := 0;
+  expired_count int := 0;
+  prev_at timestamptz := NULL;
+BEGIN
+  IF TG_TABLE_NAME = 'requests' THEN
+    req_id := NEW.id;
+  ELSE
+    req_id := NEW.request_id;
+  END IF;
+
+  SELECT * INTO r FROM app.requests WHERE id = req_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'workflow snapshot has no request'
+      USING ERRCODE = '23514', CONSTRAINT = 'requests_workflow_required';
+  END IF;
+
+  SELECT * INTO latest
+  FROM app.request_workflows
+  WHERE request_id = req_id AND version = r.version;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'every request state requires a matching workflow snapshot'
+      USING ERRCODE = '23514', CONSTRAINT = 'requests_workflow_required';
+  END IF;
+
+  SELECT * INTO first_snap
+  FROM app.request_workflows
+  WHERE request_id = req_id AND version = 1;
+  IF NOT FOUND
+     OR first_snap.action IS DISTINCT FROM 'submitted'
+     OR first_snap.changed_by IS DISTINCT FROM r.requester_id THEN
+    RAISE EXCEPTION 'version 1 must be submitted by the requester'
+      USING ERRCODE = '23514', CONSTRAINT = 'workflow_submitted_by_requester';
+  END IF;
+
+  IF TG_TABLE_NAME = 'request_workflows' THEN
+    IF NEW.actor_kind = 'user' AND NOT EXISTS (
+      SELECT 1 FROM app.users AS u WHERE u.id = NEW.changed_by
+    ) THEN
+      RAISE EXCEPTION 'snapshot actor must be an account'
+        USING ERRCODE = '23514', CONSTRAINT = 'workflow_step_actor_exists';
+    END IF;
+  END IF;
+
+  IF r.approval_status = 'pending' OR r.version = 1 THEN
+    IF NOT EXISTS (
+      SELECT 1 FROM app.users AS u
+      WHERE u.id = r.patient_id AND u.user_type = 'member'
+    ) THEN
+      RAISE EXCEPTION 'patient must be a member'
+        USING ERRCODE = '23514', CONSTRAINT = 'requests_patient_is_member';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM app.users AS u
+      WHERE u.id = r.requester_id AND u.user_type = 'officer'
+    ) THEN
+      RAISE EXCEPTION 'requester must be an officer'
+        USING ERRCODE = '23514', CONSTRAINT = 'requests_requester_is_officer';
+    END IF;
+    IF r.assigned_to IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM app.users AS u
+      WHERE u.id = r.assigned_to AND u.user_type = 'reviewer'
+    ) THEN
+      RAISE EXCEPTION 'assignee must be a reviewer'
+        USING ERRCODE = '23514', CONSTRAINT = 'requests_assignee_is_reviewer';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM app.patient_health_coverage AS c
+      WHERE c.coverage_id = r.coverage_id
+        AND c.patient_id = r.patient_id
+        AND r.date_of_service >= c.coverage_start
+        AND r.date_of_service <= c.coverage_end
+    ) THEN
+      RAISE EXCEPTION 'request requires active coverage on the date of service'
+        USING ERRCODE = '23514', CONSTRAINT = 'requests_active_coverage';
+    END IF;
+  END IF;
+
+  IF r.last_reviewed_by IS NOT NULL AND r.approval_status IN ('approved', 'denied', 'partial') THEN
+    IF latest.action = 'decided' AND NOT EXISTS (
+      SELECT 1 FROM app.users AS u
+      WHERE u.id = r.last_reviewed_by AND u.user_type = 'reviewer'
+    ) THEN
+      RAISE EXCEPTION 'deciding reviewer must be a reviewer'
+        USING ERRCODE = '23514', CONSTRAINT = 'requests_reviewer_is_reviewer';
+    END IF;
+  END IF;
+
+  IF app.uuid_or_null(latest.request_record ->> 'id') IS DISTINCT FROM r.id
+     OR (latest.request_record ->> 'version') IS DISTINCT FROM r.version::text
+     OR app.uuid_or_null(latest.request_record ->> 'patient_id') IS DISTINCT FROM r.patient_id
+     OR app.uuid_or_null(latest.request_record ->> 'requester_id') IS DISTINCT FROM r.requester_id
+     OR (latest.request_record ->> 'practice_name') IS DISTINCT FROM r.practice_name
+     OR (latest.request_record ->> 'diagnosis') IS DISTINCT FROM r.diagnosis
+     OR app.date_or_null(latest.request_record ->> 'date_of_service') IS DISTINCT FROM r.date_of_service
+     OR app.uuid_or_null(latest.request_record ->> 'coverage_id') IS DISTINCT FROM r.coverage_id
+     OR (latest.request_record ->> 'coverage_note') IS DISTINCT FROM r.coverage_note
+     OR (latest.request_record ->> 'requester_notes') IS DISTINCT FROM r.requester_notes
+     OR (latest.request_record ->> 'approval_status') IS DISTINCT FROM r.approval_status
+     OR app.uuid_or_null(latest.request_record ->> 'assigned_to') IS DISTINCT FROM r.assigned_to
+     OR app.timestamptz_or_null(latest.request_record ->> 'assigned_at') IS DISTINCT FROM r.assigned_at
+     OR app.uuid_or_null(latest.request_record ->> 'last_reviewed_by') IS DISTINCT FROM r.last_reviewed_by
+     OR app.timestamptz_or_null(latest.request_record ->> 'last_reviewed_at') IS DISTINCT FROM r.last_reviewed_at
+     OR (latest.request_record -> 'procedures') IS DISTINCT FROM r.procedures THEN
+    RAISE EXCEPTION 'snapshot request_record must match requests row'
+      USING ERRCODE = '23514', CONSTRAINT = 'workflow_snapshot_matches_request';
+  END IF;
+
+  FOR snap IN
+    SELECT * FROM app.request_workflows
+    WHERE request_id = req_id
+    ORDER BY version ASC
+  LOOP
+    IF prev_at IS NOT NULL AND snap.changed_at < prev_at THEN
+      RAISE EXCEPTION 'workflow snapshot timestamps cannot move backwards'
+        USING ERRCODE = '23514', CONSTRAINT = 'workflow_timestamps_monotonic';
+    END IF;
+    prev_at := snap.changed_at;
+    IF snap.action = 'decided' THEN
+      decided_count := decided_count + 1;
+    ELSIF snap.action = 'expired' THEN
+      expired_count := expired_count + 1;
+    END IF;
+  END LOOP;
+
+  IF r.approval_status IN ('approved', 'denied', 'partial') THEN
+    IF decided_count <> 1
+       OR latest.action IS DISTINCT FROM 'decided'
+       OR latest.changed_by IS DISTINCT FROM r.last_reviewed_by THEN
+      RAISE EXCEPTION 'decided snapshot must name the reviewer and status'
+        USING ERRCODE = '23514', CONSTRAINT = 'requests_decided_step_matches_reviewer';
+    END IF;
+  ELSIF decided_count <> 0 THEN
+    RAISE EXCEPTION 'a non-decided request cannot have a decided snapshot'
+      USING ERRCODE = '23514', CONSTRAINT = 'requests_decided_step_matches_reviewer';
+  END IF;
+
+  IF r.approval_status = 'expired' THEN
+    IF expired_count <> 1 OR latest.action IS DISTINCT FROM 'expired' THEN
+      RAISE EXCEPTION 'an expired request needs an expired snapshot'
+        USING ERRCODE = '23514', CONSTRAINT = 'requests_expired_step';
+    END IF;
+  ELSIF expired_count <> 0 THEN
+    RAISE EXCEPTION 'only an expired request has an expired snapshot'
+      USING ERRCODE = '23514', CONSTRAINT = 'requests_expired_step';
+  END IF;
+
+  IF r.approval_status = 'withdrawn' AND latest.action IS DISTINCT FROM 'withdrawn' THEN
+    RAISE EXCEPTION 'a withdrawn request must have withdrawn as its latest snapshot action'
+      USING ERRCODE = '23514', CONSTRAINT = 'requests_withdrawn_step';
+  END IF;
+
+  RETURN NULL;
+END;
+$$;
 
 CREATE CONSTRAINT TRIGGER requests_consistency
 AFTER INSERT OR UPDATE ON app.requests
@@ -1085,11 +1065,13 @@ DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
 EXECUTE FUNCTION app.enforce_coverage();
 
--- A member who is still on an officer or reviewer list cannot be deleted.
--- patient_ids has no foreign key, so the check lives here. Coverage can be
--- removed while the list still contains the id.
+-- A member on a patient list or an account in an active/decided request
+-- cannot be deleted. Accounts referenced only by expired or withdrawn
+-- requests, reassigned away, or only as last_reviewed_by may be deleted.
+-- SECURITY DEFINER lets apollo_svc trigger this check without reading requests.
 CREATE FUNCTION app.reject_listed_user_delete() RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
 SET search_path = app, pg_catalog
 AS $$
 BEGIN
@@ -1100,6 +1082,16 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'this account is on a patient list'
       USING ERRCODE = '23514', CONSTRAINT = 'users_on_patient_list';
+  END IF;
+  IF EXISTS (
+    SELECT 1
+    FROM app.requests AS r
+    WHERE (r.patient_id = OLD.id AND r.approval_status IN ('pending', 'approved', 'denied', 'partial'))
+       OR (r.requester_id = OLD.id AND r.approval_status IN ('pending', 'approved', 'denied', 'partial'))
+       OR (r.assigned_to = OLD.id AND r.approval_status = 'pending')
+  ) THEN
+    RAISE EXCEPTION 'this account is referenced by an active or decided request'
+      USING ERRCODE = '23514', CONSTRAINT = 'users_in_active_request';
   END IF;
   RETURN OLD;
 END;
@@ -1140,7 +1132,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON app.patient_health_coverage TO apollo_sv
 -- Requests and workflow rows stay undeletable for these roles and for the owner.
 GRANT DELETE ON app.patients, app.users TO apollo_svc;
 
-GRANT SELECT, INSERT, UPDATE ON app.requests, app.request_workflows TO milo_svc;
+GRANT SELECT, INSERT, UPDATE ON app.requests TO milo_svc;
+GRANT SELECT, INSERT ON app.request_workflows TO milo_svc;
 GRANT SELECT ON app.patient_health_coverage, app.patients TO milo_svc;
 -- Who the caller is. token_hash, token_expires_at, and session_revoked_at are
 -- left out on purpose, so a bug in Milo cannot select the session secret.

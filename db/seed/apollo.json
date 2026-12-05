@@ -10,7 +10,7 @@
         },
         {
           "user_type": "officer",
-          "permissions": ["submit_request", "view_practice_requests", "view_clinical_note"]
+          "permissions": ["submit_request", "edit_request", "withdraw_request", "resubmit_request", "view_practice_requests", "view_clinical_note"]
         },
         {
           "user_type": "reviewer",
@@ -18,7 +18,7 @@
         },
         {
           "user_type": "admin",
-          "permissions": ["reassign_request", "view_all", "view_clinical_note", "view_denial_reason", "view_audit", "manage_permissions"]
+          "permissions": ["edit_request", "withdraw_request", "resubmit_request", "reassign_request", "view_all", "view_clinical_note", "view_denial_reason", "view_audit", "manage_permissions"]
         }
       ]
     },

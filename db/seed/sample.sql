@@ -8,9 +8,9 @@ BEGIN;
 
 INSERT INTO app.permissions (user_type, permissions) VALUES
   ('member', ARRAY['view_own_requests']),
-  ('officer', ARRAY['submit_request', 'view_practice_requests', 'view_clinical_note']),
+  ('officer', ARRAY['submit_request', 'edit_request', 'withdraw_request', 'resubmit_request', 'view_practice_requests', 'view_clinical_note']),
   ('reviewer', ARRAY['view_queue', 'pick_up_request', 'decide_request', 'view_assigned', 'view_clinical_note', 'view_denial_reason']),
-  ('admin', ARRAY['reassign_request', 'view_all', 'view_clinical_note', 'view_denial_reason', 'view_audit', 'manage_permissions']);
+  ('admin', ARRAY['edit_request', 'withdraw_request', 'resubmit_request', 'reassign_request', 'view_all', 'view_clinical_note', 'view_denial_reason', 'view_audit', 'manage_permissions']);
 
 INSERT INTO app.users (id, name, email, user_type, practice_name, timezone) VALUES
   ('4d5e6f70-8888-4999-8aaa-111122223333', 'Operations Admin', 'admin@example.com', 'admin', NULL, NULL),
