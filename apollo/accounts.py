@@ -49,18 +49,17 @@ _PLAN_COLUMNS = [
     "is_primary",
 ]
 _IN_USE = (
-    "This account is named by a request or a workflow row, its patient list is not empty, "
+    "This account is referenced by an active or decided request as patient or requester, "
+    "is assigned to a pending request, its patient list is not empty, "
     "or its id is on an officer or reviewer list."
 )
 _IN_USE_CONSTRAINTS = frozenset(
     {
         "patients_doctor_id_fkey",
         "patient_health_coverage_patient_id_fkey",
-        "requests_patient_id_fkey",
-        "requests_requester_id_fkey",
-        "requests_last_reviewed_by_fkey",
-        "request_workflows_assigned_to_fkey",
+        "coverage_in_use",
         "users_on_patient_list",
+        "users_in_active_request",
     }
 )
 _COVERAGE_DENIED = "Only a member may record their own coverage, and an admin may record it for a member."
@@ -442,8 +441,8 @@ def delete_coverage(
                 "require_count": 1,
             }
         )
-    except GaiaError:
-        return failure(500, "internal_error", "The request could not be completed.")
+    except GaiaError as exc:
+        return _coverage_error(exc)
     return 204, None
 
 
@@ -881,6 +880,8 @@ def _coverage_error(exc: GaiaError) -> tuple[int, dict[str, Any]]:
             return failure(409, "coverage_member", "Coverage belongs to a member account.")
         if exc.constraint in _PRIMARY:
             return failure(409, "primary_coverage", "Choose another primary plan first.")
+        if exc.constraint == "coverage_in_use":
+            return failure(409, "coverage_in_use", "This coverage is referenced by a pending request.")
         if exc.constraint in _COVERAGE_SHAPE:
             return failure(
                 400,

@@ -567,7 +567,8 @@ class DeleteAccountTest(unittest.TestCase):
         self.assertEqual(body["error"]["code"], "account_in_use")
         self.assertEqual(
             body["error"]["message"],
-            "This account is named by a request or a workflow row, its patient list is not empty, "
+            "This account is referenced by an active or decided request as patient or requester, "
+            "is assigned to a pending request, its patient list is not empty, "
             "or its id is on an officer or reviewer list.",
         )
         self.assertNotIn(patient, json.dumps(body))
@@ -578,7 +579,7 @@ class DeleteAccountTest(unittest.TestCase):
             409,
             "constraint_violation",
             "The statement violates a constraint.",
-            "requests_requester_id_fkey",
+            "users_in_active_request",
         )
         blocked, blocked_body = _call(self._app(referenced), "DELETE", f"/v1/accounts/{USER_ID}", token=ADMIN_TOKEN)
         self.assertEqual(blocked, 409)

@@ -40,10 +40,18 @@ CASEY = "8d1f3e4c-3333-4444-8555-666677778888"
 CASEY_PLAN = "a11ce003-3333-4444-8555-666677778803"
 MAINE = "1a2b3c4d-5555-4666-8777-888899990000"
 UNKNOWN = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-OFFICER_PERMISSIONS = ["submit_request", "view_practice_requests", "view_clinical_note"]
+OFFICER_PERMISSIONS = [
+    "submit_request",
+    "edit_request",
+    "withdraw_request",
+    "resubmit_request",
+    "view_practice_requests",
+    "view_clinical_note",
+]
 MAINE_PATIENTS = [ALEX, BLAKE]
 IN_USE = (
-    "This account is named by a request or a workflow row, its patient list is not empty, "
+    "This account is referenced by an active or decided request as patient or requester, "
+    "is assigned to a pending request, its patient list is not empty, "
     "or its id is on an officer or reviewer list."
 )
 _PENDING = [{"line_number": 1, "code": "99213", "code_system": "cpt", "units": 1, "decision": "pending", "denial_reason": None}]
@@ -513,20 +521,27 @@ class ApolloGaiaTest(unittest.TestCase):
             {"user_type": "reviewer", "patient_ids": [patient]},
             token=admin,
         )
-        self._pending(patient_id=patient, requester_id=MAINE)
+        self._pending(patient_id=patient, requester_id=MAINE, coverage_id=self._coverage_id(plan))
         named, named_body = self._call("DELETE", f"/v1/accounts/{patient}", token=admin)
         self._assert_error(named, named_body, 409, "account_in_use")
         self.assertEqual(self._plans(patient), 1)
-        coverage_id = self.owner.execute(
-            "SELECT coverage_id FROM app.patient_health_coverage WHERE health_plan_id = %s",
-            (plan,),
-        ).fetchone()[0]
-        self._call("DELETE", f"/v1/accounts/{patient}/coverage/{coverage_id}", token=admin)
-        self.assertEqual(self._plans(patient), 0)
+        coverage_id = self._coverage_id(plan)
+        blocked_cov, blocked_cov_body = self._call(
+            "DELETE",
+            f"/v1/accounts/{patient}/coverage/{coverage_id}",
+            token=admin,
+        )
+        self._assert_error(blocked_cov, blocked_cov_body, 409, "coverage_in_use")
+        narrowed_cov, narrowed_cov_body = self._call(
+            "PATCH",
+            f"/v1/accounts/{patient}/coverage/{coverage_id}",
+            {"coverage_end": "2026-11-01"},
+            token=admin,
+        )
+        self._assert_error(narrowed_cov, narrowed_cov_body, 409, "coverage_in_use")
+        self.assertEqual(self._plans(patient), 1)
         self.assertEqual(self._requests(patient), 1)
         self.assertEqual(self._patients(keeper), [patient])
-        still_named, still_named_body = self._call("DELETE", f"/v1/accounts/{patient}", token=admin)
-        self._assert_error(still_named, still_named_body, 409, "account_in_use")
 
         requester = self._officer(admin)
         self._pending(patient_id=ALEX, requester_id=requester)
@@ -536,13 +551,28 @@ class ApolloGaiaTest(unittest.TestCase):
 
         reviewer = self._reviewer(admin)
         self._decided(patient_id=ALEX, requester_id=MAINE, reviewer_id=reviewer)
-        decided, decided_body = self._call("DELETE", f"/v1/accounts/{reviewer}", token=admin)
-        self._assert_error(decided, decided_body, 409, "account_in_use")
+        decided_del, decided_del_body = self._call("DELETE", f"/v1/accounts/{reviewer}", token=admin)
+        self.assertEqual(decided_del, 204)
+        self.assertIsNone(decided_del_body)
 
         holder = self._reviewer(admin)
         self._pending(patient_id=ALEX, requester_id=MAINE, assigned_to=holder)
         held, held_body = self._call("DELETE", f"/v1/accounts/{holder}", token=admin)
         self._assert_error(held, held_body, 409, "account_in_use")
+
+        withdrawn_member = self._member(admin)
+        withdrawn_plan = self._plan_id()
+        self._call("PUT", f"/v1/accounts/{withdrawn_member}/coverage", self._plan(withdrawn_plan), token=admin)
+        withdrawn_cov_id = self._coverage_id(withdrawn_plan)
+        self._withdrawn(patient_id=withdrawn_member, requester_id=MAINE, coverage_id=withdrawn_cov_id)
+        del_cov_status, _ = self._call(
+            "DELETE",
+            f"/v1/accounts/{withdrawn_member}/coverage/{withdrawn_cov_id}",
+            token=admin,
+        )
+        self.assertEqual(del_cov_status, 204)
+        del_mem_status, _ = self._call("DELETE", f"/v1/accounts/{withdrawn_member}", token=admin)
+        self.assertEqual(del_mem_status, 204)
 
         covered = self._member(admin)
         self._call("PUT", f"/v1/accounts/{covered}/coverage", self._plan(self._plan_id()), token=admin)
@@ -1124,82 +1154,206 @@ class ApolloGaiaTest(unittest.TestCase):
             return None
         return [str(patient_id) for patient_id in row[0]]
 
-    def _pending(self, *, patient_id: str, requester_id: str, assigned_to: str | None = None) -> None:
+    def _coverage_id(self, health_plan_id: str) -> str:
+        row = self.owner.execute(
+            "SELECT coverage_id::text FROM app.patient_health_coverage WHERE health_plan_id = %s",
+            (health_plan_id,),
+        ).fetchone()
+        assert row is not None
+        return row[0]
+
+    def _user_meta(self, user_id: str) -> tuple[str, str, str | None]:
+        row = self.owner.execute(
+            "SELECT name, email::text, practice_name FROM app.users WHERE id = %s",
+            (user_id,),
+        ).fetchone()
+        assert row is not None
+        return row[0], row[1], row[2]
+
+    def _insert_snapshot(
+        self,
+        *,
+        request_id: str,
+        version: int,
+        action: str,
+        changed_by: str,
+        changed_at: str,
+        record: dict[str, Any],
+    ) -> None:
+        name, email, _ = self._user_meta(changed_by)
+        self.owner.execute(
+            """
+            INSERT INTO app.request_workflows (
+              request_id, version, action, actor_kind, changed_by, changed_by_name,
+              changed_by_email, changed_at, request_record
+            ) VALUES (%s, %s, %s, 'user', %s, %s, %s, %s, %s)
+            """,
+            (request_id, version, action, changed_by, name, email, changed_at, Jsonb(record)),
+        )
+
+    def _pending(
+        self,
+        *,
+        patient_id: str,
+        requester_id: str,
+        assigned_to: str | None = None,
+        coverage_id: str | None = None,
+    ) -> None:
         request_id = str(uuid.uuid4())
-        steps: list[dict[str, Any]] = [
-            {
-                "action": "submitted",
-                "actor_kind": "user",
-                "actor_user_id": requester_id,
-                "at": "2026-11-25T18:00:00Z",
-                "assigned_to": None,
-                "outcome": None,
-            }
-        ]
-        assigned_at = None
-        if assigned_to is not None:
-            steps.append(
-                {
-                    "action": "picked_up",
-                    "actor_kind": "user",
-                    "actor_user_id": assigned_to,
-                    "at": "2026-11-25T18:10:00Z",
-                    "assigned_to": assigned_to,
-                    "outcome": None,
-                }
-            )
-            assigned_at = "2026-11-25T18:10:00Z"
+        _, _, practice = self._user_meta(requester_id)
+        practice_name = practice or "Maine Orthopedics"
+        cov_id = coverage_id or "a11ce001-1111-4222-8333-444455556601"
+        assigned_at = "2026-11-25T18:10:00Z" if assigned_to is not None else None
+        version = 2 if assigned_to is not None else 1
         with self.owner.transaction():
             self.owner.execute(
                 """
                 INSERT INTO app.requests (
-                  id, patient_id, requester_id, procedures, diagnosis, date_of_service, approval_status
-                ) VALUES (%s, %s, %s, %s, 'M54.5', '2026-12-01', 'pending')
+                  id, patient_id, requester_id, practice_name, procedures, diagnosis,
+                  date_of_service, coverage_id, approval_status, assigned_to, assigned_at, version
+                ) VALUES (%s, %s, %s, %s, %s, 'M54.5', '2026-12-01', %s, 'pending', %s, %s, %s)
                 """,
-                (request_id, patient_id, requester_id, Jsonb(_PENDING)),
+                (request_id, patient_id, requester_id, practice_name, Jsonb(_PENDING), cov_id, assigned_to, assigned_at, version),
             )
-            self.owner.execute(
-                """
-                INSERT INTO app.request_workflows (request_id, assigned_to, assigned_date, steps)
-                VALUES (%s, %s, %s, %s)
-                """,
-                (request_id, assigned_to, assigned_at, Jsonb(steps)),
+            base_record: dict[str, Any] = {
+                "id": request_id,
+                "version": 1,
+                "patient_id": patient_id,
+                "requester_id": requester_id,
+                "practice_name": practice_name,
+                "diagnosis": "M54.5",
+                "date_of_service": "2026-12-01",
+                "coverage_id": cov_id,
+                "coverage_note": None,
+                "requester_notes": None,
+                "approval_status": "pending",
+                "assigned_to": None,
+                "assigned_at": None,
+                "last_reviewed_by": None,
+                "last_reviewed_at": None,
+                "procedures": _PENDING,
+            }
+            self._insert_snapshot(
+                request_id=request_id,
+                version=1,
+                action="submitted",
+                changed_by=requester_id,
+                changed_at="2026-11-25T18:00:00Z",
+                record=base_record,
             )
+            if assigned_to is not None:
+                self._insert_snapshot(
+                    request_id=request_id,
+                    version=2,
+                    action="picked_up",
+                    changed_by=assigned_to,
+                    changed_at="2026-11-25T18:10:00Z",
+                    record={**base_record, "version": 2, "assigned_to": assigned_to, "assigned_at": assigned_at},
+                )
 
     def _decided(self, *, patient_id: str, requester_id: str, reviewer_id: str) -> None:
         request_id = str(uuid.uuid4())
-        steps = [
-            {
-                "action": "submitted",
-                "actor_kind": "user",
-                "actor_user_id": requester_id,
-                "at": "2026-11-25T18:00:00Z",
-                "assigned_to": None,
-                "outcome": None,
-            },
-            {
-                "action": "decided",
-                "actor_kind": "user",
-                "actor_user_id": reviewer_id,
-                "at": "2026-11-25T18:20:00Z",
-                "assigned_to": None,
-                "outcome": "approved",
-            },
-        ]
+        _, _, practice = self._user_meta(requester_id)
+        practice_name = practice or "Maine Orthopedics"
+        cov_id = "a11ce001-1111-4222-8333-444455556601"
+        reviewed_at = "2026-11-25T18:20:00Z"
         with self.owner.transaction():
             self.owner.execute(
                 """
                 INSERT INTO app.requests (
-                  id, patient_id, requester_id, procedures, diagnosis, date_of_service,
-                  approval_status, last_reviewed_by, last_reviewed_at
-                ) VALUES (%s, %s, %s, %s, 'M54.5', '2026-12-01', 'approved', %s, %s)
+                  id, patient_id, requester_id, practice_name, procedures, diagnosis, date_of_service,
+                  coverage_id, approval_status, last_reviewed_by, last_reviewed_at, version
+                ) VALUES (%s, %s, %s, %s, %s, 'M54.5', '2026-12-01', %s, 'approved', %s, %s, 2)
                 """,
-                (request_id, patient_id, requester_id, Jsonb(_APPROVED), reviewer_id, "2026-11-25T18:20:00Z"),
+                (request_id, patient_id, requester_id, practice_name, Jsonb(_APPROVED), cov_id, reviewer_id, reviewed_at),
             )
+            base_record: dict[str, Any] = {
+                "id": request_id,
+                "version": 1,
+                "patient_id": patient_id,
+                "requester_id": requester_id,
+                "practice_name": practice_name,
+                "diagnosis": "M54.5",
+                "date_of_service": "2026-12-01",
+                "coverage_id": cov_id,
+                "coverage_note": None,
+                "requester_notes": None,
+                "approval_status": "pending",
+                "assigned_to": None,
+                "assigned_at": None,
+                "last_reviewed_by": None,
+                "last_reviewed_at": None,
+                "procedures": _PENDING,
+            }
+            self._insert_snapshot(
+                request_id=request_id,
+                version=1,
+                action="submitted",
+                changed_by=requester_id,
+                changed_at="2026-11-25T18:00:00Z",
+                record=base_record,
+            )
+            self._insert_snapshot(
+                request_id=request_id,
+                version=2,
+                action="decided",
+                changed_by=reviewer_id,
+                changed_at=reviewed_at,
+                record={
+                    **base_record,
+                    "version": 2,
+                    "approval_status": "approved",
+                    "last_reviewed_by": reviewer_id,
+                    "last_reviewed_at": reviewed_at,
+                    "procedures": _APPROVED,
+                },
+            )
+
+    def _withdrawn(self, *, patient_id: str, requester_id: str, coverage_id: str) -> None:
+        request_id = str(uuid.uuid4())
+        _, _, practice = self._user_meta(requester_id)
+        practice_name = practice or "Maine Orthopedics"
+        with self.owner.transaction():
             self.owner.execute(
                 """
-                INSERT INTO app.request_workflows (request_id, outcome, steps)
-                VALUES (%s, 'approved', %s)
+                INSERT INTO app.requests (
+                  id, patient_id, requester_id, practice_name, procedures, diagnosis,
+                  date_of_service, coverage_id, approval_status, version
+                ) VALUES (%s, %s, %s, %s, %s, 'M54.5', '2026-12-01', %s, 'withdrawn', 2)
                 """,
-                (request_id, Jsonb(steps)),
+                (request_id, patient_id, requester_id, practice_name, Jsonb(_PENDING), coverage_id),
+            )
+            base_record: dict[str, Any] = {
+                "id": request_id,
+                "version": 1,
+                "patient_id": patient_id,
+                "requester_id": requester_id,
+                "practice_name": practice_name,
+                "diagnosis": "M54.5",
+                "date_of_service": "2026-12-01",
+                "coverage_id": coverage_id,
+                "coverage_note": None,
+                "requester_notes": None,
+                "approval_status": "pending",
+                "assigned_to": None,
+                "assigned_at": None,
+                "last_reviewed_by": None,
+                "last_reviewed_at": None,
+                "procedures": _PENDING,
+            }
+            self._insert_snapshot(
+                request_id=request_id,
+                version=1,
+                action="submitted",
+                changed_by=requester_id,
+                changed_at="2026-11-25T18:00:00Z",
+                record=base_record,
+            )
+            self._insert_snapshot(
+                request_id=request_id,
+                version=2,
+                action="withdrawn",
+                changed_by=requester_id,
+                changed_at="2026-11-25T18:30:00Z",
+                record={**base_record, "version": 2, "approval_status": "withdrawn"},
             )
